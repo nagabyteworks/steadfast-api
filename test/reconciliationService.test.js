@@ -156,7 +156,7 @@ test("a slow broker cycle never overlaps the interval cycle", async (t) => {
 test("a failed broker cycle backs off and later cycles recover", async (t) => {
   let currentTime = 1000;
   let fail = true;
-  const { service, calls } = setup(t, {
+  const { store, service, calls } = setup(t, {
     request: async (url, payload, options) => {
       calls.push({ url, payload, options });
       if (fail && url.endsWith("/PositionBook")) {
@@ -168,6 +168,7 @@ test("a failed broker cycle backs off and later cycles recover", async (t) => {
     },
     service: { now: () => currentTime },
   });
+  seed(store);
   await service.runOnce();
   assert.equal(service.getStatus().currentStatus, "failed");
   assert.equal(service.getStatus().lastError, "ECONNABORTED");
@@ -180,6 +181,71 @@ test("a failed broker cycle backs off and later cycles recover", async (t) => {
   assert.equal(service.getStatus().lastSuccessfulAt, currentTime);
   assert.equal(calls.length, 5);
   await service.stop();
+});
+
+test("unresolved positions are not reported as successfully reconciled", async (t) => {
+  const { service } = setup(t);
+  await service.runOnce();
+  assert.equal(service.getStatus().currentStatus, "unresolved");
+  assert.equal(service.getStatus().lastSuccessfulAt, null);
+  assert.equal(service.getStatus().lastError, "RECONCILIATION_UNRESOLVED");
+  await service.stop();
+});
+
+test("identical orders returned for both products are reconciled once", async (t) => {
+  const order = { norenordno: "entry-1", tsym: "NIFTYCE", exch: "NFO", prd: "M",
+    trantype: "B", status: "COMPLETE", qty: "75", fillshares: "75" };
+  const { store, service } = setup(t, {
+    request: async (url) => {
+      if (url.endsWith("/PositionBook")) return { status: 200, data: [position] };
+      if (url.endsWith("/OrderBook")) return { status: 200, data: [order] };
+      return { status: 200, data: [openingTrade] };
+    },
+  });
+  seed(store);
+  await service.runOnce();
+  assert.equal(service.getStatus().currentStatus, "success");
+  assert.equal(service.getStatus().orderCount, 1);
+  assert.equal(store.getBrokerOrder(account, "entry-1").filled_quantity, 75);
+  await service.stop();
+});
+
+test("conflicting order snapshots fail before broker order state is written", async (t) => {
+  const order = { norenordno: "entry-1", tsym: "NIFTYCE", exch: "NFO", prd: "M",
+    trantype: "B", status: "COMPLETE", qty: "75", fillshares: "75" };
+  let orderCalls = 0;
+  const { store, service } = setup(t, {
+    request: async (url) => {
+      if (url.endsWith("/PositionBook")) return { status: 200, data: [position] };
+      if (url.endsWith("/OrderBook")) return {
+        status: 200, data: [{ ...order, fillshares: orderCalls++ ? "50" : "75" }],
+      };
+      return { status: 200, data: [openingTrade] };
+    },
+  });
+  await service.runOnce();
+  assert.equal(service.getStatus().currentStatus, "failed");
+  assert.equal(store.getBrokerOrder(account, "entry-1"), null);
+  await service.stop();
+});
+
+test("duplicate or malformed executions fail even when broker requests succeed", async (t) => {
+  for (const trades of [[openingTrade, openingTrade], [{ ...openingTrade, flid: undefined }]]) {
+    const { store, service } = setup(t, { snapshot: { trades } });
+    seed(store);
+    await service.runOnce();
+    assert.equal(service.getStatus().currentStatus, "failed");
+    assert.equal(store.get("NIFTYCE").status, "armed");
+    await service.stop();
+  }
+});
+
+test("broker order state batch rolls back when a later row is invalid", (t) => {
+  const { store } = setup(t);
+  const valid = { orderId: "1", tsym: "NIFTYCE", exch: "NFO", prd: "M", side: "B",
+    quantity: 75, filledQuantity: 0, remainingQuantity: 75, averageFillPrice: null, status: "OPEN" };
+  assert.throws(() => store.recordBrokerOrders(account, [valid, { ...valid, orderId: null }]));
+  assert.equal(store.getBrokerOrder(account, "1"), null);
 });
 
 test("the cycle reconciles BUY and SELL fills, remaining quantities, and weighted averages", async (t) => {

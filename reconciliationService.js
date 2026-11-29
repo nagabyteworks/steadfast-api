@@ -1,4 +1,5 @@
 const { randomUUID } = require("node:crypto");
+const { isDeepStrictEqual } = require("node:util");
 const axios = require("axios");
 const { reconstructOpeningFill } = require("./positionLifecycle");
 
@@ -26,6 +27,29 @@ function asBook(data, name) {
   throw new Error(`Invalid ${name} response from Flattrade`);
 }
 
+function mergeOrderBooks(books) {
+  const orders = new Map();
+  for (const book of books) {
+    const seen = new Set();
+    for (const [index, order] of book.data.entries()) {
+      const id = order?.norenordno;
+      if (typeof id !== "string" || !id || seen.has(id)) {
+        throw Object.assign(new Error("Invalid or duplicate order identity"), {
+          reconciliationStage: "order_book_merge", recordIndex: index, product: book.product,
+        });
+      }
+      seen.add(id);
+      if (orders.has(id) && !isDeepStrictEqual(orders.get(id), order)) {
+        throw Object.assign(new Error("Conflicting order snapshots"), {
+          reconciliationStage: "order_book_merge", recordIndex: index, product: book.product,
+        });
+      }
+      orders.set(id, order);
+    }
+  }
+  return [...orders.values()];
+}
+
 function parseInteger(value, name, { signed = false, allowMissing = false } = {}) {
   if (allowMissing && (value === undefined || value === null || value === "")) return null;
   if ((typeof value !== "string" && typeof value !== "number") ||
@@ -50,26 +74,32 @@ function getOrderState(order) {
 function aggregateFills(trades) {
   const fills = new Map();
   const seen = new Set();
-  for (const trade of trades) {
-    if (!trade || typeof trade !== "object" || Array.isArray(trade) ||
-        typeof trade.norenordno !== "string" || !trade.norenordno ||
-        typeof trade.flid !== "string" || !trade.flid ||
-        !["B", "S"].includes(trade.trantype)) {
-      throw new Error("Invalid trade execution identity in Flattrade response");
+  for (const [index, trade] of trades.entries()) {
+    try {
+      if (!trade || typeof trade !== "object" || Array.isArray(trade) ||
+          typeof trade.norenordno !== "string" || !trade.norenordno ||
+          typeof trade.flid !== "string" || !trade.flid ||
+          !["B", "S"].includes(trade.trantype)) {
+        throw new Error("Invalid trade execution identity in Flattrade response");
+      }
+      const fillKey = `${trade.norenordno}|${trade.flid}`;
+      if (seen.has(fillKey)) throw new Error("Duplicate trade execution in Flattrade response");
+      seen.add(fillKey);
+      const quantity = parseInteger(trade.flqty, "trade quantity");
+      const price = Number(trade.flprc);
+      if (!quantity || typeof trade.flprc !== "string" && typeof trade.flprc !== "number" ||
+          !Number.isFinite(price) || price <= 0) {
+        throw new Error("Invalid trade execution quantity or price in Flattrade response");
+      }
+      const item = fills.get(trade.norenordno) || { quantity: 0, value: 0 };
+      item.quantity += quantity;
+      item.value += quantity * price;
+      fills.set(trade.norenordno, item);
+    } catch (error) {
+      error.reconciliationStage = "trade_validation";
+      error.recordIndex = index;
+      throw error;
     }
-    const fillKey = `${trade.norenordno}|${trade.flid}`;
-    if (seen.has(fillKey)) throw new Error("Duplicate trade execution in Flattrade response");
-    seen.add(fillKey);
-    const quantity = parseInteger(trade.flqty, "trade quantity");
-    const price = Number(trade.flprc);
-    if (!quantity || typeof trade.flprc !== "string" && typeof trade.flprc !== "number" ||
-        !Number.isFinite(price) || price <= 0) {
-      throw new Error("Invalid trade execution quantity or price in Flattrade response");
-    }
-    const item = fills.get(trade.norenordno) || { quantity: 0, value: 0 };
-    item.quantity += quantity;
-    item.value += quantity * price;
-    fills.set(trade.norenordno, item);
   }
   return fills;
 }
@@ -230,6 +260,7 @@ function createReconciliationService({
 
   const reconcileSnapshot = ({ positions, orders, trades }) => {
     const fills = aggregateFills(trades);
+    const orderMismatch = checkOrderBooks(orders, fills);
     status.brokerStateUpdates = store.recordBrokerOrders(account || "", summarizeOrders(orders, fills));
     if (lotLedger) {
       for (const lot of lotLedger.list(account || "")) {
@@ -267,7 +298,6 @@ function createReconciliationService({
         }
       }
     }
-    const orderMismatch = checkOrderBooks(orders, fills);
     const openBySymbol = new Map();
     for (const position of positions) {
       if (!position || typeof position.tsym !== "string" || !position.tsym ||
@@ -303,6 +333,14 @@ function createReconciliationService({
       try {
         opening = reconstructOpeningFill(position, trades, tradingDay());
       } catch (error) {
+        console.error(JSON.stringify({
+          event: "broker_reconciliation_record_failure",
+          cycleId: status.currentCycleId,
+          stage: "position_lifecycle",
+          recordIndex: positions.indexOf(position),
+          error: typeof error.message === "string" && error.message.startsWith("Position needs reconciliation:")
+            ? error.message : "POSITION_LIFECYCLE_INVALID",
+        }));
         discrepancies++;
         unresolved++;
         setActionRequired(tsym, rule, error.message);
@@ -521,6 +559,7 @@ function createReconciliationService({
     let leaseClaimed = false;
     let outcome = "failed";
     let error = null;
+    let stage = "lease";
     try {
       if (retryAt > startedAt) {
         status.skippedCycles++;
@@ -534,6 +573,7 @@ function createReconciliationService({
         outcome = "skipped";
         return;
       }
+      stage = "session";
       const session = getSession();
       if (!session?.usersession || !session.userid) {
         throw Object.assign(new Error("Flattrade session is unavailable"), { code: "SESSION_UNAVAILABLE" });
@@ -546,6 +586,7 @@ function createReconciliationService({
       ];
       const responses = [];
       for (const [endpoint, product] of specs) {
+        stage = `fetch_${endpoint}`;
         const call = { endpoint, product, status: null, rows: 0 };
         calls.push(call);
         const response = await brokerRequest(endpoint, session, product);
@@ -556,15 +597,17 @@ function createReconciliationService({
         responses.push({ endpoint, product, data });
       }
       const positions = responses.find((item) => item.endpoint === "PositionBook").data;
-      const orders = responses.filter((item) => item.endpoint === "OrderBook").flatMap((item) => item.data);
+      stage = "order_book_merge";
+      const orders = mergeOrderBooks(responses.filter((item) => item.endpoint === "OrderBook"));
       const trades = responses.find((item) => item.endpoint === "TradeBook").data;
+      stage = "reconcile_snapshot";
       const result = reconcileSnapshot({ positions, orders, trades });
       consecutiveFailures = 0;
       retryAt = 0;
-      status.lastSuccessfulAt = now();
-      status.lastError = null;
-      status.currentStatus = "success";
-      outcome = "success";
+      status.currentStatus = result.unresolved || result.discrepancies ? "unresolved" : "success";
+      if (status.currentStatus === "success") status.lastSuccessfulAt = now();
+      status.lastError = status.currentStatus === "success" ? null : "RECONCILIATION_UNRESOLVED";
+      outcome = status.currentStatus;
       console.log(JSON.stringify({
         event: "broker_reconciliation_cycle",
         cycleId,
@@ -573,6 +616,7 @@ function createReconciliationService({
         completedAt: now(),
         durationMs: now() - startedAt,
         apiCalls: calls,
+        status: outcome,
         positionsChecked: positions.length,
         ordersChecked: orders.length,
         discrepancies: result.discrepancies,
@@ -600,6 +644,11 @@ function createReconciliationService({
         apiCalls: calls,
         status: "failed",
         error: status.lastError,
+        stage: caught.reconciliationStage || stage,
+        recordIndex: Number.isInteger(caught.recordIndex) ? caught.recordIndex : null,
+        product: caught.product || null,
+        validation: caught.reconciliationStage === "trade_validation" ||
+          caught.reconciliationStage === "order_book_merge" ? caught.message : null,
       }));
     } finally {
       if (leaseClaimed) store.releaseReconciliationLease(owner);
@@ -679,5 +728,6 @@ module.exports = {
   INTERVAL_MS,
   asBook,
   aggregateFills,
+  mergeOrderBooks,
   getOrderState,
 };

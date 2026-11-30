@@ -1,0 +1,929 @@
+import express from "express";
+import { createProxyMiddleware } from "http-proxy-middleware";
+import axios from "axios";
+import NodeCache from "node-cache";
+import fs from "node:fs";
+import path from "node:path";
+import * as csv from "fast-csv";
+import qs from "qs";
+import { parse, isBefore } from "date-fns";
+import { createHash, randomUUID } from "node:crypto";
+import { requireTradingEnabled } from "../middleware/requireTradingEnabled.js";
+import { requireInternalToken } from "../middleware/requireInternalToken.js";
+import { createRiskRouter } from "./risk.js";
+import { apiDirectory } from "../runtimePaths.js";
+import type { StoredCredentials, SymbolStrike } from "../types/domain.js";
+
+// Compile-time only: retain the existing unresolved runtime reference unchanged.
+declare const sign: number;
+
+const symbolCache = new NodeCache({ stdTTL: 4 * 60 * 60 });
+const MAX_ORDER_LOTS = 10;
+const lotSizeCache = new NodeCache({ stdTTL: 4 * 60 * 60 });
+const serverManagedOrderFields = new Set([
+  "uid", "actid", "exch", "tsym", "qty", "prc", "prd",
+  "trantype", "prctyp", "ret", "ordersource",
+]);
+
+const lotSizeFiles = { NFO: "Nfo_Index_Derivatives.csv", BFO: "Bfo_Index_Derivatives.csv" };
+const encodeSymbol = (symbol) => encodeURIComponent(symbol).replace(/%20/g, "+")
+  .replace(/[!'()*]/g, (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
+const readNfoLotSize = (tradingSymbol, exchange = "NFO") => new Promise((resolve, reject) => {
+  const filePath = path.join(apiDirectory, "symbols", lotSizeFiles[exchange]);
+  const source = fs.createReadStream(filePath);
+  const parser = source.pipe(csv.parse({ headers: true }));
+  let lotSize = null;
+
+  source.on("error", reject);
+  parser
+    .on("data", (row) => {
+      if (row.Exchange === exchange && row.Tradingsymbol === tradingSymbol) {
+        const parsedLotSize = Number(row.Lotsize);
+        if (Number.isSafeInteger(parsedLotSize) && parsedLotSize > 0) {
+          lotSize = parsedLotSize;
+        }
+      }
+    })
+    .on("error", reject)
+    .on("end", () => resolve(lotSize));
+});
+
+const getNfoLotSize = async (tradingSymbol, exchange = "NFO") => {
+  const cacheKey = `${exchange}|${tradingSymbol}`;
+  const cachedLotSize = lotSizeCache.get(cacheKey);
+  if (cachedLotSize) {
+    return cachedLotSize;
+  }
+
+  const lotSize = await readNfoLotSize(tradingSymbol, exchange);
+  if (lotSize) {
+    lotSizeCache.set(cacheKey, lotSize);
+  }
+  return lotSize;
+};
+
+const createFlattradeRouter = (
+  storedCredentials,
+  internalToken,
+  onSessionUpdated = async () => {},
+  resolveNfoLotSize = getNfoLotSize,
+  sessionStore = null,
+  environment = process.env.NODE_ENV,
+  serverManagedAccount = environment === "production" || Boolean(
+    process.env.FLATTRADE_CLIENT_ID &&
+    process.env.FLATTRADE_API_KEY &&
+    process.env.FLATTRADE_API_SECRET
+  ),
+  riskStore = null,
+  reconciliationService = null,
+  lotLedger = null
+) => {
+  const router = express.Router();
+  const production = environment === "production";
+  const restrictedTrading = production || serverManagedAccount;
+  let loginInProgress = false;
+  const getStoredSession = () => sessionStore ? sessionStore.get() : storedCredentials.flattrade;
+  const suspendRisk = (reason) => {
+    if (riskStore && serverManagedAccount) {
+      riskStore.suspendAll(process.env.FLATTRADE_CLIENT_ID || "", `Position needs reconciliation: ${reason}`);
+    }
+  };
+
+  const getSession = (req) => serverManagedAccount
+    ? getStoredSession()
+    : {
+        usersession: req.query.FLATTRADE_API_TOKEN || req.headers.authorization?.split(" ")[1],
+        userid: req.query.FLATTRADE_CLIENT_ID,
+      };
+
+  const requireServerManagedTrading = (req, res, next) => {
+    if (!serverManagedAccount) {
+      return res.status(403).json({
+        message: "Flattrade live trading requires credentials configured in the API environment",
+      });
+    }
+    next();
+  };
+
+  if (riskStore && serverManagedAccount) {
+    router.use("/risk", createRiskRouter({
+      store: riskStore, getSession: getStoredSession, internalToken, reconciliationService,
+    }));
+  }
+
+  if (lotLedger) {
+    router.get("/lots", (req, res) => {
+      const account = serverManagedAccount ? (process.env.FLATTRADE_CLIENT_ID || "") : (req.query.FLATTRADE_CLIENT_ID || "");
+      const symbol = typeof req.query.symbol === "string" ? req.query.symbol : null;
+      res.set("Cache-Control", "no-store").json({
+        lots: symbol ? lotLedger.listBySymbol(account, symbol) : lotLedger.list(account),
+      });
+    });
+
+    router.post("/lots/sync", async (req, res) => {
+      try {
+        const session = getStoredSession();
+        if (!session?.usersession || !session.userid) {
+          return res.status(503).json({ message: "Lot reconciliation requires an active Flattrade session" });
+        }
+        const account = process.env.FLATTRADE_CLIENT_ID || session.userid;
+        const payload = `jKey=${session.usersession}&jData=${JSON.stringify({ uid: session.userid, actid: session.userid })}`;
+        const [positionResponse, tradeResponse] = await Promise.all([
+          axios.post("https://piconnect.flattrade.in/PiConnectAPI/PositionBook", payload, { headers: { "Content-Type": "application/x-www-form-urlencoded" }, timeout: 10000 }),
+          axios.post("https://piconnect.flattrade.in/PiConnectAPI/TradeBook", payload, { headers: { "Content-Type": "application/x-www-form-urlencoded" }, timeout: 10000 }),
+        ]);
+        const positions = Array.isArray(positionResponse.data) ? positionResponse.data : [];
+        const trades = Array.isArray(tradeResponse.data) ? tradeResponse.data : [];
+        const synced = [];
+        for (const position of positions) {
+          const netQuantity = Number(position.netqty);
+          if (!Number.isSafeInteger(netQuantity) || netQuantity === 0) continue;
+          const relevant = trades.filter((trade) => trade?.tsym === position.tsym &&
+            trade?.exch === position.exch && trade?.prd === position.prd);
+          const entrySide = netQuantity > 0 ? "B" : "S";
+          const entryFills = relevant.filter((trade) => trade.trantype === entrySide);
+          let remainingNet = Math.abs(netQuantity);
+          if (!entryFills.length) {
+            const legacyId = `${position.tsym}:legacy`;
+            const existing = lotLedger.get(account, legacyId);
+            synced.push(lotLedger.save(account, {
+              ...(existing || {}),
+              lotId: legacyId,
+              positionId: `${position.exch}:${position.prd}:${position.tsym}`,
+              symbol: position.tsym,
+              exchange: position.exch,
+              productType: position.prd,
+              side: netQuantity > 0 ? "long" : "short",
+              quantity: remainingNet,
+              remainingQuantity: remainingNet,
+              entryAveragePrice: Number(position.netavgprc) || null,
+              status: "OPEN",
+              legacy: true,
+            }));
+            continue;
+          }
+          const entries = new Map();
+          for (const fill of entryFills) {
+            const key = fill.norenordno || fill.flid;
+            const qty = Number(fill.flqty);
+            const price = Number(fill.flprc);
+            if (!key || !Number.isSafeInteger(qty) || qty <= 0 || !Number.isFinite(price) || price <= 0) continue;
+            const entry = entries.get(key) || { orderId: key, quantity: 0, value: 0, timestamp: fill.fltm || null };
+            entry.quantity += qty;
+            entry.value += qty * price;
+            entries.set(key, entry);
+          }
+          let lotNumber = 1;
+          for (const entry of entries.values()) {
+            const quantity = Math.min(entry.quantity, remainingNet);
+            if (quantity <= 0) break;
+            const lotId = `${position.tsym}:${entry.orderId}:${lotNumber}`;
+            const existing = lotLedger.get(account, lotId);
+            synced.push(lotLedger.save(account, {
+              ...(existing || {}),
+              lotId,
+              positionId: `${position.exch}:${position.prd}:${position.tsym}`,
+              symbol: position.tsym,
+              exchange: position.exch,
+              productType: position.prd,
+              side: netQuantity > 0 ? "long" : "short",
+              quantity,
+              remainingQuantity: existing?.remainingQuantity ?? quantity,
+              entryOrderId: entry.orderId,
+              entryAveragePrice: entry.value / entry.quantity,
+              status: existing?.status || "OPEN",
+              legacy: false,
+              entryTimestamp: existing?.entryTimestamp || entry.timestamp,
+            }));
+            remainingNet -= quantity;
+            lotNumber++;
+          }
+        }
+        res.set("Cache-Control", "no-store").json({ lots: synced });
+      } catch (error) {
+        console.error("Lot synchronization failed", { code: error.code });
+        res.status(502).json({ message: "Lot synchronization could not verify broker executions" });
+      }
+    });
+    router.put("/lots/:lotId", (req, res) => {
+      try {
+        const account = serverManagedAccount ? (process.env.FLATTRADE_CLIENT_ID || "") : (req.query.FLATTRADE_CLIENT_ID || "");
+        const lot = lotLedger.save(account, { ...req.body, lotId: req.params.lotId });
+        res.set("Cache-Control", "no-store").json({ lot });
+      } catch (error) {
+        res.status(error.status || 400).json({ message: error.message });
+      }
+    });
+    const lotAccount = () => serverManagedAccount
+      ? (process.env.FLATTRADE_CLIENT_ID || getStoredSession()?.userid || "")
+      : "";
+
+    router.patch("/lots/:lotId/protection", requireTradingEnabled, (req, res) => {
+      try {
+        const account = lotAccount();
+        const existing = lotLedger.get(account, req.params.lotId);
+        if (!existing || existing.remainingQuantity <= 0) {
+          return res.status(404).json({ message: "Active lot not found" });
+        }
+        const patch = {};
+        for (const field of ["stopLoss", "target", "trailingStopLoss", "protectionEnabled",
+          "highestFavourablePrice", "trailingActivationThreshold", "trailingDistance",
+          "trailingStep", "trailingActive"]) {
+          if (field in (req.body || {})) patch[field] = req.body[field];
+        }
+        if ("protectionEnabled" in patch &&
+            typeof patch.protectionEnabled !== "boolean") {
+          return res.status(400).json({ message: "Invalid lot protection state" });
+        }
+        for (const field of ["stopLoss", "target", "trailingStopLoss",
+          "trailingActivationThreshold", "trailingDistance", "trailingStep"]) {
+          if (field in patch && patch[field] !== null &&
+              (!Number.isFinite(Number(patch[field])) || Number(patch[field]) <= 0)) {
+            return res.status(400).json({ message: `Invalid ${field}` });
+          }
+        }
+        const lot = lotLedger.updateProtection(account, req.params.lotId, patch);
+        res.set("Cache-Control", "no-store").json({ lot });
+      } catch (error) {
+        res.status(500).json({ message: "Unable to update lot protection" });
+      }
+    });
+
+    const executeLotExit = async (req, res, lotId, reason, ltp = null) => {
+      const account = lotAccount();
+      const lot = lotLedger.get(account, lotId);
+      if (!lot) return res.status(404).json({ message: "Lot not found" });
+      if (lot.remainingQuantity <= 0) return res.status(409).json({ message: "Lot is already closed", lot });
+      if (!lot.protectionEnabled && reason !== "Manual exit") {
+        return res.status(409).json({ message: "Lot protection is disabled", lot });
+      }
+      if (ltp != null && reason !== "Manual exit") {
+        const price = Number(ltp);
+        if (!Number.isFinite(price) || price <= 0) return res.status(400).json({ message: "Invalid lot trigger price" });
+        if (lot.trailingStopLoss != null && lot.trailingDistance != null && lot.trailingActive) {
+          const candidate = Number((price - sign * Number(lot.trailingDistance)).toFixed(2));
+          if (sign * (candidate - Number(lot.trailingStopLoss)) > 0) {
+            lotLedger.updateProtection(account, lotId, {
+              stopLoss: candidate,
+              highestFavourablePrice: price,
+            });
+          }
+        } else if (lot.trailingDistance != null && lot.trailingActivationThreshold != null &&
+            sign * (price - Number(lot.trailingActivationThreshold)) >= 0) {
+          lotLedger.updateProtection(account, lotId, {
+            trailingActive: true,
+            highestFavourablePrice: price,
+            stopLoss: Number((price - sign * Number(lot.trailingDistance)).toFixed(2)),
+          });
+        }
+        const crossed = reason === "Stop-loss"
+          ? lot.stopLoss != null && sign * (price - Number(lot.stopLoss)) <= 0
+          : lot.target != null && sign * (price - Number(lot.target)) >= 0;
+        if (!crossed) return res.status(409).json({ message: "Lot trigger price has not crossed its protection level" });
+      }
+      if (lot.status === "EXIT_PENDING" || lot.status === "EXIT_PARTIALLY_FILLED" ||
+          lot.status === "EXIT_COMPLETED") {
+        return res.status(409).json({ lot, message: "Lot exit is already in progress or complete" });
+      }
+      let livePrice = Number(ltp);
+      if (!Number.isFinite(livePrice) || livePrice <= 0) {
+        const session = getStoredSession();
+        if (!session?.usersession || !session.userid) {
+          return res.status(503).json({ lot, message: "Lot exit requires an active Flattrade session" });
+        }
+        try {
+          const positionPayload = `jKey=${session.usersession}&jData=${JSON.stringify({ uid: session.userid, actid: session.userid })}`;
+          const positionResponse = await axios.post(
+            "https://piconnect.flattrade.in/PiConnectAPI/PositionBook",
+            positionPayload,
+            { headers: { "Content-Type": "application/x-www-form-urlencoded" }, timeout: 10000 },
+          );
+
+          const position = Array.isArray(positionResponse.data)
+            ? positionResponse.data.find((item) => item?.tsym === lot.symbol &&
+              item?.exch === lot.exchange && item?.prd === lot.productType)
+            : null;
+          livePrice = Number(position?.lp);
+        } catch (error) {
+          return res.status(502).json({ lot, message: "Lot exit requires a live price and broker reconciliation" });
+        }
+      }
+      if (!Number.isFinite(livePrice) || livePrice <= 0) {
+        return res.status(400).json({ lot, message: "A live price is required for the lot exit" });
+      }
+      const intentId = `${lotId}:${randomUUID()}`;
+      const reserved = lotLedger.reserveExit(account, lotId, intentId);
+      if (!reserved.reserved) return res.status(409).json({ lot: reserved.lot, message: reserved.reason });
+
+      const session = getStoredSession();
+      if (!session?.usersession || !session.userid) {
+        return res.status(503).json({ lot: reserved.lot, message: "Lot exit reservation is unresolved: Flattrade session unavailable" });
+      }
+      const quantity = reserved.quantity;
+      const selling = lot.side === "long";
+      const exitPrice = Number.isFinite(livePrice) && livePrice > 0
+        ? livePrice
+        : null;
+      if (!exitPrice) {
+        return res.status(400).json({ lot: reserved.lot, message: "A live price is required for the lot exit" });
+      }
+      const ticks = (exitPrice * (selling ? 1 - 0.02 : 1 + 0.02)) / 0.05;
+      const price = Math.max(0.05, (selling ? Math.floor(ticks) : Math.ceil(ticks)) * 0.05).toFixed(2);
+      const order = {
+        uid: session.userid,
+        actid: session.userid,
+        exch: lot.exchange,
+        tsym: encodeSymbol(lot.symbol),
+        qty: String(quantity),
+        prc: price,
+        prd: lot.productType,
+        trantype: selling ? "S" : "B",
+        prctyp: "LMT",
+        ret: "DAY",
+        ordersource: "API",
+      };
+      try {
+        const orderPayload = `jData=${JSON.stringify(order)}&jKey=${session.usersession}`;
+        const response = await axios.post("https://piconnect.flattrade.in/PiConnectAPI/PlaceOrder",
+          orderPayload, { headers: { "Content-Type": "application/x-www-form-urlencoded" }, timeout: 10000 });
+        if (response.data?.stat !== "Ok" || typeof response.data.norenordno !== "string" ||
+            !response.data.norenordno) {
+          return res.status(502).json({
+            lot: lotLedger.get(account, lotId),
+            message: "Lot exit was rejected or returned without a broker order ID",
+          });
+        }
+        lotLedger.recordBrokerExit(account, lotId, intentId, response.data.norenordno,
+          `${reason}: Flattrade accepted exit order ${response.data.norenordno}; fill unconfirmed`);
+        if (reconciliationService) void reconciliationService.requestNow("lot_exit_submitted");
+        res.status(202).json({
+          lot: lotLedger.get(account, lotId),
+          brokerOrderId: response.data.norenordno,
+          intentId,
+        });
+      } catch (error) {
+        lotLedger.updateProtection(account, lotId, {
+          protectionState: "RECONCILIATION_REQUIRED",
+        });
+        if (reconciliationService) void reconciliationService.requestNow("lot_exit_uncertain");
+        res.status(502).json({
+          lot: lotLedger.get(account, lotId),
+          message: "Lot exit status is uncertain; automatic reconciliation will resolve the submission",
+        });
+      }
+    };
+
+    router.post("/lots/:lotId/exit", requireTradingEnabled, requireServerManagedTrading,
+      (req, res) => executeLotExit(req, res, req.params.lotId, "Manual exit", req.body?.ltp));
+    router.post("/lots/:lotId/trigger", requireTradingEnabled, requireServerManagedTrading,
+      (req, res) => executeLotExit(req, res, req.params.lotId,
+        req.body?.reason === "Target" ? "Target" : "Stop-loss", req.body?.ltp));
+    router.delete("/lots/:lotId", (req, res) => {
+      const account = serverManagedAccount ? (process.env.FLATTRADE_CLIENT_ID || "") : (req.query.FLATTRADE_CLIENT_ID || "");
+      res.set("Cache-Control", "no-store").json({ removed: lotLedger.remove(account, req.params.lotId) });
+    });
+  }
+
+  const configuredAccount = () => ({
+    apiKey: process.env.FLATTRADE_API_KEY,
+    apiSecret: process.env.FLATTRADE_API_SECRET,
+    clientId: process.env.FLATTRADE_CLIENT_ID,
+  });
+  router.use(
+    "/flattradeApi",
+    (req, res, next) => serverManagedAccount
+      ? res.status(403).json({ message: "Raw broker proxy is disabled for server-managed accounts" })
+      : next(),
+    requireTradingEnabled,
+    createProxyMiddleware({
+      target: "https://authapi.flattrade.in",
+      changeOrigin: true,
+      pathRewrite: {
+        "^/flattradeApi": "",
+      },
+    })
+  );
+  router.post("/generateToken", async (req, res) => {
+    console.log("Received generateToken request");
+    if (serverManagedAccount) {
+      const { apiKey, apiSecret, clientId } = configuredAccount();
+      const requestCode = req.body?.request_code;
+      if (!apiKey || !apiSecret || !clientId) {
+        return res.status(503).json({ message: "Flattrade account is not configured on the server" });
+      }
+      if (typeof requestCode !== "string" || !requestCode || requestCode.length > 1024) {
+        return res.status(400).json({ message: "Invalid Flattrade request code" });
+      }
+      if (loginInProgress) {
+        return res.status(409).json({ message: "A Flattrade session exchange is already in progress" });
+      }
+      loginInProgress = true;
+      try {
+        if (sessionStore) sessionStore.clear();
+        storedCredentials.flattrade = { usersession: "", userid: "" };
+        const apiSecretHash = createHash("sha256")
+          .update(apiKey + requestCode + apiSecret)
+          .digest("hex");
+        const response = await axios.post("https://authapi.flattrade.in/trade/apitoken", {
+          api_key: apiKey,
+          request_code: requestCode,
+          api_secret: apiSecretHash,
+        }, { headers: { "Content-Type": "application/json" }, timeout: 10000 });
+        const status = response.data?.status ?? response.data?.stat;
+        if (
+          typeof status !== "string" || status.toLowerCase() !== "ok" ||
+          typeof response.data?.token !== "string" || !response.data.token ||
+          typeof response.data?.client !== "string" ||
+          response.data.client.toUpperCase() !== clientId.toUpperCase()
+        ) {
+          return res.status(502).json({ message: "Flattrade did not issue a session for the configured account" });
+        }
+        const session = { usersession: response.data.token, userid: clientId };
+        if (sessionStore) sessionStore.set(session);
+        else storedCredentials.flattrade = session;
+        try {
+          await onSessionUpdated();
+          if (reconciliationService) void reconciliationService.requestNow("session_updated");
+        } catch (error) {
+          console.error("Unable to restart Flattrade streaming after session exchange:", error.message);
+          return res.status(503).json({ message: "Flattrade session created, but the streaming service could not be restarted" });
+        }
+        return res.set("Cache-Control", "no-store").json({ connected: true });
+      } catch (error) {
+        console.error("Flattrade session exchange failed", { code: error.code, status: error.response?.status });
+        return res.status(502).json({ message: "Flattrade session exchange failed" });
+      } finally {
+        loginInProgress = false;
+      }
+    }
+    try {
+      if (!req.body || Object.keys(req.body).length === 0) {
+        throw new Error("Empty request body");
+      }
+  
+      const response = await axios.post(
+        "https://authapi.flattrade.in/trade/apitoken",
+        req.body,
+        {
+          headers: {
+            "Content-Type": "application/json",
+          },
+        }
+      );
+      res.json(response.data);
+    } catch (error) {
+      console.error("Error in generateToken:", error.message);
+      res
+        .status(400)
+        .json({ message: "Error generating token", error: error.message });
+    }
+  });
+  router.get("/account", (req, res) => {
+    if (!serverManagedAccount) {
+      return res.status(404).json({ message: "Server-managed account is not enabled" });
+    }
+    const { apiKey, apiSecret, clientId } = configuredAccount();
+    const configured = Boolean(apiKey && apiSecret && clientId);
+    const session = getStoredSession();
+    res.set("Cache-Control", "no-store").json({
+      configured,
+      clientId: configured ? clientId : null,
+      hasSession: Boolean(session.usersession),
+      ...(session.expiresAt && { expiresAt: new Date(session.expiresAt).toISOString() }),
+    });
+  });
+  router.get("/auth", (req, res) => {
+    const { apiKey, apiSecret, clientId } = configuredAccount();
+    if (!serverManagedAccount || !apiKey || !apiSecret || !clientId) {
+      return res.status(503).json({ message: "Flattrade account is not configured on the server" });
+    }
+    res.set("Cache-Control", "no-store").redirect(`https://auth.flattrade.in/?app_key=${encodeURIComponent(apiKey)}`);
+  });
+  if (!production) {
+    router.get("/test", (req, res) => {
+      console.log("Test route accessed");
+      res.status(200).json({ message: "Flattrade router is working" });
+    });
+
+    router.head("/test", (req, res) => {
+      console.log("Test route accessed (HEAD)");
+      res.status(200).end();
+    });
+  }
+
+  // ===> NON-TRADING API CALLS  <===
+
+  // ===> Endpoint to store the credentials
+  router.post("/setCredentials", (req, res) => {
+    if (serverManagedAccount) {
+      return res.status(403).json({ message: "Browser-provided credentials are disabled for server-managed accounts" });
+    }
+    console.log("Received POST request to set credentials");
+    const { usersession, userid } = req.body;
+
+    // Store the credentials
+    storedCredentials.flattrade = {
+      usersession,
+      userid,
+    };
+
+    res.json({ message: "Flattrade Credentials updated successfully" });
+    console.log(
+      `${new Date().toLocaleTimeString()}  Updated Flattrade credentials`
+    );
+  });
+
+  // ===> Endpoint to use the stored credentials
+  router.get("/websocketData", requireInternalToken(internalToken), (req, res) => {
+    // console.log("Received GET request for flattrade websocket data");
+
+    // Use the stored credentials
+    const { usersession, userid } = serverManagedAccount ? getStoredSession() : storedCredentials.flattrade;
+    const websocketData = { usersession, userid };
+
+    res.set("Cache-Control", "no-store").json(websocketData);
+    console.log(
+      `${new Date().toLocaleTimeString()}  Sending Flattrade websocket data`
+    );
+  });
+
+  // ===> Get Flattrade Funds
+  router.post("/fundLimit", async (req, res) => {
+    const { usersession: jKey, userid: clientId } = getSession(req);
+
+    if (!jKey || !clientId) {
+      return res
+        .status(400)
+        .json({ message: "API token or Client ID is missing." });
+    }
+
+    const jData = JSON.stringify({
+      uid: clientId,
+      actid: clientId,
+    });
+    const payload = `jKey=${jKey}&jData=${jData}`;
+
+    try {
+      const response = await axios.post(
+        "https://piconnect.flattrade.in/PiConnectAPI/Limits",
+        payload,
+        {
+          timeout: 10000,
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+        }
+      );
+      res.json(response.data);
+    } catch (error) {
+      console.error("Error fetching Flattrade fund limits", { code: error.code, status: error.response?.status });
+      res.status(502).json({ message: "Error fetching Flattrade fund limits" });
+    }
+  });
+
+  router.get("/positions", async (req, res) => {
+    const { usersession, userid } = getSession(req);
+    if (!usersession || !userid) {
+      suspendRisk("Flattrade session is unavailable");
+      return res.status(401).json({ message: "Flattrade session is unavailable" });
+    }
+    try {
+      const payload = `jKey=${usersession}&jData=${JSON.stringify({ uid: userid, actid: userid })}`;
+      const response = await axios.post(
+        "https://piconnect.flattrade.in/PiConnectAPI/PositionBook",
+        payload,
+        { headers: { "Content-Type": "application/x-www-form-urlencoded" }, timeout: 10000 }
+      );
+      if (!Array.isArray(response.data) || response.data.length === 0) suspendRisk("broker position book is unavailable or empty");
+      res.json(response.data);
+    } catch (error) {
+      console.error("Error fetching Flattrade positions", { code: error.code, status: error.response?.status });
+      suspendRisk(error.code === "ECONNABORTED" || error.code === "ETIMEDOUT"
+        ? "broker position request timed out" : "broker position request failed");
+      res.status(502).json({ message: "Error fetching Flattrade positions" });
+    }
+  });
+
+  // ===> Get Flattrade Symbols
+  router.get("/symbols", (req, res) => {
+    const { exchangeSymbol, masterSymbol } = req.query as Record<string, string>;
+
+    const cacheKey = `${exchangeSymbol}_${masterSymbol}`;
+
+    const cachedData = symbolCache.get(cacheKey);
+    if (cachedData) {
+      return res.json(cachedData);
+    }
+
+    const callStrikes: SymbolStrike[] = [];
+    const putStrikes: SymbolStrike[] = [];
+    const expiryDates = new Set<string>();
+
+    const csvFilePath =
+      exchangeSymbol === "BFO"
+        ? "./symbols/Bfo_Index_Derivatives.csv"
+        : "./symbols/Nfo_Index_Derivatives.csv";
+
+    fs.createReadStream(csvFilePath)
+      .pipe(csv.parse({ headers: true }))
+      .on("data", (row: Record<string, string>) => {
+        if (
+          row["Symbol"] === masterSymbol &&
+          row["Exchange"] === exchangeSymbol
+        ) {
+          const parsedLotSize = Number(row["Lotsize"]);
+          const strikeData = {
+            tradingSymbol: row["Tradingsymbol"],
+            securityId: row["Token"],
+            expiryDate: row["Expiry"], // Send expiry date without parsing or formatting
+            strikePrice: row["Strike"],
+            lotSize: Number.isSafeInteger(parsedLotSize) && parsedLotSize > 0
+              ? parsedLotSize
+              : null,
+          };
+          if (row["Optiontype"] === "CE") {
+            callStrikes.push(strikeData);
+          } else if (row["Optiontype"] === "PE") {
+            putStrikes.push(strikeData);
+          }
+          expiryDates.add(row["Expiry"]);
+        }
+      })
+      .on("end", () => {
+        console.log("\nFinished processing file");
+        console.log(`Call Strikes: ${callStrikes.length}`);
+        console.log(`Put Strikes: ${putStrikes.length}`);
+        console.log(`Expiry Dates: ${expiryDates.size}`);
+
+        callStrikes.sort((a, b) => Number(a.strikePrice) - Number(b.strikePrice));
+        putStrikes.sort((a, b) => Number(a.strikePrice) - Number(b.strikePrice));
+        // Filter out past dates and sort the remaining expiry dates
+        const today = new Date();
+        const sortedExpiryDates = Array.from(expiryDates)
+          .filter(
+            (dateStr) =>
+              !isBefore(parse(dateStr, "dd-MMM-yyyy", new Date()), today) ||
+              parse(dateStr, "dd-MMM-yyyy", new Date()).toDateString() ===
+                today.toDateString()
+          )
+          .sort((a, b) => {
+            const dateA = parse(a, "dd-MMM-yyyy", new Date());
+            const dateB = parse(b, "dd-MMM-yyyy", new Date());
+            return dateA.getTime() - dateB.getTime();
+          });
+
+        const result = {
+          callStrikes,
+          putStrikes,
+          expiryDates: sortedExpiryDates,
+        };
+        symbolCache.set(cacheKey, result);
+
+        res.json(result);
+      })
+      .on("error", (error) => {
+        res
+          .status(500)
+          .json({ message: "Failed to process Flattrade CSV file" });
+        console.error("Error processing Flattrade CSV file:", error);
+      });
+  });
+
+  // ===> Get Flattrade Orders and Trades
+  router.get("/getOrdersAndTrades", async (req, res) => {
+    const { usersession: jKey, userid: clientId } = getSession(req);
+
+    if (!jKey || !clientId) {
+      suspendRisk("Flattrade session is unavailable");
+      return res
+        .status(400)
+        .json({ message: "Token or Client ID is missing." });
+    }
+
+    const orderBookPayload = `jKey=${jKey}&jData=${JSON.stringify({
+      uid: clientId,
+      prd: "M",
+    })}`;
+    const tradeBookPayload = `jKey=${jKey}&jData=${JSON.stringify({
+      uid: clientId,
+      actid: clientId,
+    })}`;
+
+    try {
+      // Fetch Order Book
+      const orderBookRes = await axios.post(
+        "https://piconnect.flattrade.in/PiConnectAPI/OrderBook",
+        orderBookPayload,
+        {
+          timeout: 10000,
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+        }
+      );
+
+      // Fetch Trade Book
+      const tradeBookRes = await axios.post(
+        "https://piconnect.flattrade.in/PiConnectAPI/TradeBook",
+        tradeBookPayload,
+        {
+          timeout: 10000,
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+        }
+      );
+      if (!Array.isArray(tradeBookRes.data) || tradeBookRes.data.length === 0) suspendRisk("broker trade book is unavailable or empty");
+
+      res.json({
+        orderBook: orderBookRes.data,
+        tradeBook: tradeBookRes.data,
+      });
+    } catch (error) {
+      console.error("Error fetching Flattrade orders and trades", { code: error.code, status: error.response?.status });
+      suspendRisk(error.code === "ECONNABORTED" || error.code === "ETIMEDOUT"
+        ? "broker history request timed out" : "broker history request failed");
+      res.status(502).json({ message: "Error fetching Flattrade orders and trades" });
+    }
+  });
+
+  // ===> Get Flattrade Option Greek
+  router.post("/getOptionGreek", async (req, res) => {
+    const { usersession: jKey } = getSession(req);
+    const { jData } = req.body;
+
+    if (!jKey) {
+      return res
+        .status(400)
+        .json({ message: "Token is missing. Please generate a token first." });
+    }
+
+    const payload = `jKey=${jKey}&jData=${jData}`;
+
+    try {
+      const response = await axios.post(
+        "https://piconnect.flattrade.in/PiConnectAPI/GetOptionGreek",
+        payload,
+        {
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+        }
+      );
+      res.json(response.data);
+    } catch (error) {
+      console.error("Error getting Flattrade option Greek", { code: error.code, status: error.response?.status });
+      res.status(502).json({ message: "Error getting Flattrade option Greek" });
+    }
+  });
+
+  //===> TRADING API CALLS <===
+
+  // ===> Place Flattrade Order
+  router.post("/placeOrder", requireTradingEnabled, requireServerManagedTrading, async (req, res) => {
+    const { usersession: jKey } = getSession(req);
+
+    if (!jKey) {
+      return res
+        .status(400)
+        .json({ message: "Token is missing. Please generate a token first." });
+    }
+
+    const jData = typeof req.body === "string" ? qs.parse(req.body) : req.body;
+    if (!jData || typeof jData !== "object" || Array.isArray(jData)) {
+      return res.status(400).json({ message: "Invalid order payload" });
+    }
+
+    if (restrictedTrading) {
+      if (Object.keys(jData).some((field) => !serverManagedOrderFields.has(field))) {
+        return res.status(400).json({ message: "Unsupported server-managed order fields" });
+      }
+      if (!["MKT", "LMT"].includes(jData.prctyp)) {
+        return res.status(400).json({ message: "Unsupported server-managed order type" });
+      }
+      if (!["NFO", "BFO"].includes(jData.exch)) {
+        return res.status(403).json({ message: "Server-managed orders are limited to NSE and BSE index derivatives" });
+      }
+      if (
+        typeof jData.tsym !== "string" || !jData.tsym ||
+        !["B", "S"].includes(jData.trantype) ||
+        !["I", "M"].includes(jData.prd) ||
+        jData.ret !== "DAY" ||
+        (jData.ordersource !== undefined && jData.ordersource !== "API") ||
+        !/^\d+(?:\.\d+)?$/.test(String(jData.prc)) ||
+        !Number.isFinite(Number(jData.prc)) ||
+        (jData.prctyp === "LMT" && Number(jData.prc) <= 0)
+      ) {
+        return res.status(400).json({ message: "Invalid server-managed order parameters" });
+      }
+      const quantity = Number(jData.qty);
+      if (!/^\d+$/.test(String(jData.qty)) || !Number.isSafeInteger(quantity) || quantity <= 0) {
+        return res.status(400).json({ message: "Order quantity must be a positive whole number" });
+      }
+
+      let lotSize;
+      try {
+        lotSize = await resolveNfoLotSize(jData.tsym, jData.exch);
+      } catch (error) {
+        console.error("Unable to verify Flattrade NFO lot size", { code: error.code });
+        return res.status(503).json({ message: "Unable to verify contract lot size; order was not sent" });
+      }
+      if (!lotSize) {
+        return res.status(400).json({ message: "Unknown index derivatives contract; order was not sent" });
+      }
+      if (quantity % lotSize !== 0 || quantity > lotSize * MAX_ORDER_LOTS) {
+        return res.status(400).json({ message: `Server-managed orders must be 1 to ${MAX_ORDER_LOTS} whole contract lots` });
+      }
+
+      const currentSession = getSession(req);
+      if (!currentSession.usersession || currentSession.usersession !== jKey) {
+        return res.status(401).json({ message: "Broker session changed; order was not sent" });
+      }
+      jData.uid = currentSession.userid;
+      jData.actid = currentSession.userid;
+    }
+
+    if (restrictedTrading && (
+      typeof jKey !== "string" || /[&\r\n]/.test(jKey) ||
+      typeof jData.uid !== "string" || !jData.uid || /[&\r\n]/.test(jData.uid)
+    )) {
+      return res.status(503).json({ message: "Invalid broker session; order was not sent" });
+    }
+    const brokerOrder = restrictedTrading
+      ? { ...jData, tsym: encodeURIComponent(jData.tsym).replace(/%20/g, "+").replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`) }
+      : jData;
+    const payload = restrictedTrading
+      ? `jData=${JSON.stringify(brokerOrder)}&jKey=${jKey}`
+      : `jKey=${jKey}&jData=${JSON.stringify(jData)}`;
+
+    try {
+      const response = await axios.post(
+        "https://piconnect.flattrade.in/PiConnectAPI/PlaceOrder",
+        payload,
+        {
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+        }
+      );
+      if (reconciliationService) void reconciliationService.requestNow("order_submitted");
+      res.json(response.data);
+    } catch (error) {
+      if (reconciliationService) void reconciliationService.requestNow("order_status_uncertain");
+      const brokerResponse = error.response?.data;
+      const brokerMessage = brokerResponse?.stat === "Not_Ok" &&
+        typeof brokerResponse.emsg === "string" && brokerResponse.emsg.trim()
+        ? brokerResponse.emsg.split(jKey).join("[redacted]").slice(0, 500)
+        : null;
+      const rejected = error.response?.status >= 400 && error.response.status < 500 && brokerMessage;
+      console.error("Error placing Flattrade order", { code: error.code, status: error.response?.status });
+      res.status(502).json({
+        message: rejected
+          ? `Flattrade rejected the order: ${brokerMessage}`
+          : "Order status is uncertain; automatic reconciliation is in progress. Do not retry yet.",
+      });
+    }
+  });
+
+  // ===> Cancel Flattrade Order
+  router.post("/cancelOrder", requireTradingEnabled, requireServerManagedTrading, async (req, res) => {
+    const { norenordno } = req.body;
+    const session = getSession(req);
+    const uid = serverManagedAccount ? session.userid : req.body.uid;
+    const jKey = session.usersession;
+
+    if (!jKey) {
+      return res
+        .status(400)
+        .json({ message: "Token is missing. Please generate a token first." });
+    }
+
+    const jData = JSON.stringify({ norenordno, uid });
+    const payload = `jKey=${jKey}&jData=${jData}`;
+
+    try {
+      const response = await axios.post(
+        "https://piconnect.flattrade.in/PiConnectAPI/CancelOrder",
+        payload,
+        {
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+        }
+      );
+      if (reconciliationService) void reconciliationService.requestNow("order_cancelled");
+      res.json(response.data);
+    } catch (error) {
+      if (reconciliationService) void reconciliationService.requestNow("cancellation_status_uncertain");
+      res.status(500).json({
+        message: "Error cancelling Flattrade order",
+        error: error.message,
+      });
+      console.error("Error cancelling Flattrade order:", error.message);
+    }
+  });
+
+  return router;
+};
+
+export { createFlattradeRouter };

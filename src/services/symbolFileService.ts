@@ -4,7 +4,7 @@ import axios from "axios";
 import { formatISO, fromUnixTime, isBefore } from "date-fns";
 import { apiDirectory } from "../runtimePaths.js";
 
-const symbolsFolder = path.join(apiDirectory, 'symbols'); // Ensure 'symbols' folder exists
+const symbolsFolder = path.join(apiDirectory, 'symbols'); // Keep downloaded symbol files together
 
 // Ensure 'symbols' folder exists
 if (!fs.existsSync(symbolsFolder)) {

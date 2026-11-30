@@ -293,7 +293,7 @@ function createLotLedger(directory) {
           message, remaining === 0 ? now : lot.exitTimestamp,
           now, account || "", lotId).changes > 0;
     },
-    close(account, lotId) {
+    closeLot(account, lotId) {
       const now = Date.now();
       return db.prepare(`UPDATE lot_position SET remaining_quantity = 0, status = 'closed',
         exit_timestamp = ?, updated_at = ? WHERE account = ? AND lot_id = ?`)

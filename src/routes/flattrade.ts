@@ -11,11 +11,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { requireTradingEnabled } from "../middleware/requireTradingEnabled.js";
 import { requireInternalToken } from "../middleware/requireInternalToken.js";
 import { createRiskRouter } from "./risk.js";
+import { isLotExitPending, planLotSync } from "../domain/lotSync.js";
 import { apiDirectory } from "../runtimePaths.js";
 import type { StoredCredentials, SymbolStrike } from "../types/domain.js";
-
-// Compile-time only: retain the existing unresolved runtime reference unchanged.
-declare const sign: number;
 
 const symbolCache = new NodeCache({ stdTTL: 4 * 60 * 60 });
 const MAX_ORDER_LOTS = 10;
@@ -132,73 +130,40 @@ const createFlattradeRouter = (
           axios.post("https://piconnect.flattrade.in/PiConnectAPI/PositionBook", payload, { headers: { "Content-Type": "application/x-www-form-urlencoded" }, timeout: 10000 }),
           axios.post("https://piconnect.flattrade.in/PiConnectAPI/TradeBook", payload, { headers: { "Content-Type": "application/x-www-form-urlencoded" }, timeout: 10000 }),
         ]);
-        const positions = Array.isArray(positionResponse.data) ? positionResponse.data : [];
+        const positionsRead = Array.isArray(positionResponse.data);
+        const positions = positionsRead ? positionResponse.data : [];
         const trades = Array.isArray(tradeResponse.data) ? tradeResponse.data : [];
-        const synced = [];
+        const openPositionIds = new Set();
         for (const position of positions) {
           const netQuantity = Number(position.netqty);
           if (!Number.isSafeInteger(netQuantity) || netQuantity === 0) continue;
-          const relevant = trades.filter((trade) => trade?.tsym === position.tsym &&
-            trade?.exch === position.exch && trade?.prd === position.prd);
-          const entrySide = netQuantity > 0 ? "B" : "S";
-          const entryFills = relevant.filter((trade) => trade.trantype === entrySide);
-          let remainingNet = Math.abs(netQuantity);
-          if (!entryFills.length) {
-            const legacyId = `${position.tsym}:legacy`;
-            const existing = lotLedger.get(account, legacyId);
-            synced.push(lotLedger.save(account, {
-              ...(existing || {}),
-              lotId: legacyId,
-              positionId: `${position.exch}:${position.prd}:${position.tsym}`,
-              symbol: position.tsym,
-              exchange: position.exch,
-              productType: position.prd,
-              side: netQuantity > 0 ? "long" : "short",
-              quantity: remainingNet,
-              remainingQuantity: remainingNet,
-              entryAveragePrice: Number(position.netavgprc) || null,
-              status: "OPEN",
-              legacy: true,
-            }));
-            continue;
+          const positionId = `${position.exch}:${position.prd}:${position.tsym}`;
+          openPositionIds.add(positionId);
+          let lotSize = Number(position.ls);
+          if (!Number.isSafeInteger(lotSize) || lotSize <= 0) {
+            try {
+              lotSize = Number(await resolveNfoLotSize(position.tsym, position.exch));
+            } catch {
+              lotSize = 0;
+            }
           }
-          const entries = new Map();
-          for (const fill of entryFills) {
-            const key = fill.norenordno || fill.flid;
-            const qty = Number(fill.flqty);
-            const price = Number(fill.flprc);
-            if (!key || !Number.isSafeInteger(qty) || qty <= 0 || !Number.isFinite(price) || price <= 0) continue;
-            const entry = entries.get(key) || { orderId: key, quantity: 0, value: 0, timestamp: fill.fltm || null };
-            entry.quantity += qty;
-            entry.value += qty * price;
-            entries.set(key, entry);
-          }
-          let lotNumber = 1;
-          for (const entry of entries.values()) {
-            const quantity = Math.min(entry.quantity, remainingNet);
-            if (quantity <= 0) break;
-            const lotId = `${position.tsym}:${entry.orderId}:${lotNumber}`;
-            const existing = lotLedger.get(account, lotId);
-            synced.push(lotLedger.save(account, {
-              ...(existing || {}),
-              lotId,
-              positionId: `${position.exch}:${position.prd}:${position.tsym}`,
-              symbol: position.tsym,
-              exchange: position.exch,
-              productType: position.prd,
-              side: netQuantity > 0 ? "long" : "short",
-              quantity,
-              remainingQuantity: existing?.remainingQuantity ?? quantity,
-              entryOrderId: entry.orderId,
-              entryAveragePrice: entry.value / entry.quantity,
-              status: existing?.status || "OPEN",
-              legacy: false,
-              entryTimestamp: existing?.entryTimestamp || entry.timestamp,
-            }));
-            remainingNet -= quantity;
-            lotNumber++;
+          const plan = planLotSync({
+            position, trades, lotSize,
+            existingLots: lotLedger.listBySymbol(account, position.tsym)
+              .filter((lot) => lot.positionId === positionId),
+          });
+          for (const lotId of plan.staleIds) lotLedger.remove(account, lotId);
+          for (const lot of plan.lots) lotLedger.save(account, lot);
+        }
+        // Only prune after a valid position book, so a broker error cannot close every lot.
+        if (positionsRead) {
+          for (const lot of lotLedger.list(account)) {
+            if (lot.remainingQuantity > 0 && !isLotExitPending(lot) && !openPositionIds.has(lot.positionId)) {
+              lotLedger.closeLot(account, lot.lotId);
+            }
           }
         }
+        const synced = lotLedger.list(account).filter((lot) => openPositionIds.has(lot.positionId));
         res.set("Cache-Control", "no-store").json({ lots: synced });
       } catch (error) {
         console.error("Lot synchronization failed", { code: error.code });
@@ -249,17 +214,19 @@ const createFlattradeRouter = (
       }
     });
 
-    const executeLotExit = async (req, res, lotId, reason, ltp = null) => {
+    const reply = (status, body) => ({ status, body });
+    const performLotExit = async (lotId, reason, ltp = null) => {
       const account = lotAccount();
       const lot = lotLedger.get(account, lotId);
-      if (!lot) return res.status(404).json({ message: "Lot not found" });
-      if (lot.remainingQuantity <= 0) return res.status(409).json({ message: "Lot is already closed", lot });
+      const sign = lot?.side === "long" ? 1 : -1;
+      if (!lot) return reply(404, { message: "Lot not found" });
+      if (lot.remainingQuantity <= 0) return reply(409, { message: "Lot is already closed", lot });
       if (!lot.protectionEnabled && reason !== "Manual exit") {
-        return res.status(409).json({ message: "Lot protection is disabled", lot });
+        return reply(409, { message: "Lot protection is disabled", lot });
       }
       if (ltp != null && reason !== "Manual exit") {
         const price = Number(ltp);
-        if (!Number.isFinite(price) || price <= 0) return res.status(400).json({ message: "Invalid lot trigger price" });
+        if (!Number.isFinite(price) || price <= 0) return reply(400, { message: "Invalid lot trigger price" });
         if (lot.trailingStopLoss != null && lot.trailingDistance != null && lot.trailingActive) {
           const candidate = Number((price - sign * Number(lot.trailingDistance)).toFixed(2));
           if (sign * (candidate - Number(lot.trailingStopLoss)) > 0) {
@@ -279,17 +246,17 @@ const createFlattradeRouter = (
         const crossed = reason === "Stop-loss"
           ? lot.stopLoss != null && sign * (price - Number(lot.stopLoss)) <= 0
           : lot.target != null && sign * (price - Number(lot.target)) >= 0;
-        if (!crossed) return res.status(409).json({ message: "Lot trigger price has not crossed its protection level" });
+        if (!crossed) return reply(409, { message: "Lot trigger price has not crossed its protection level" });
       }
       if (lot.status === "EXIT_PENDING" || lot.status === "EXIT_PARTIALLY_FILLED" ||
           lot.status === "EXIT_COMPLETED") {
-        return res.status(409).json({ lot, message: "Lot exit is already in progress or complete" });
+        return reply(409, { lot, message: "Lot exit is already in progress or complete" });
       }
       let livePrice = Number(ltp);
       if (!Number.isFinite(livePrice) || livePrice <= 0) {
         const session = getStoredSession();
         if (!session?.usersession || !session.userid) {
-          return res.status(503).json({ lot, message: "Lot exit requires an active Flattrade session" });
+          return reply(503, { lot, message: "Lot exit requires an active Flattrade session" });
         }
         try {
           const positionPayload = `jKey=${session.usersession}&jData=${JSON.stringify({ uid: session.userid, actid: session.userid })}`;
@@ -305,19 +272,19 @@ const createFlattradeRouter = (
             : null;
           livePrice = Number(position?.lp);
         } catch (error) {
-          return res.status(502).json({ lot, message: "Lot exit requires a live price and broker reconciliation" });
+          return reply(502, { lot, message: "Lot exit requires a live price and broker reconciliation" });
         }
       }
       if (!Number.isFinite(livePrice) || livePrice <= 0) {
-        return res.status(400).json({ lot, message: "A live price is required for the lot exit" });
+        return reply(400, { lot, message: "A live price is required for the lot exit" });
       }
       const intentId = `${lotId}:${randomUUID()}`;
       const reserved = lotLedger.reserveExit(account, lotId, intentId);
-      if (!reserved.reserved) return res.status(409).json({ lot: reserved.lot, message: reserved.reason });
+      if (!reserved.reserved) return reply(409, { lot: reserved.lot, message: reserved.reason });
 
       const session = getStoredSession();
       if (!session?.usersession || !session.userid) {
-        return res.status(503).json({ lot: reserved.lot, message: "Lot exit reservation is unresolved: Flattrade session unavailable" });
+        return reply(503, { lot: reserved.lot, message: "Lot exit reservation is unresolved: Flattrade session unavailable" });
       }
       const quantity = reserved.quantity;
       const selling = lot.side === "long";
@@ -325,7 +292,7 @@ const createFlattradeRouter = (
         ? livePrice
         : null;
       if (!exitPrice) {
-        return res.status(400).json({ lot: reserved.lot, message: "A live price is required for the lot exit" });
+        return reply(400, { lot: reserved.lot, message: "A live price is required for the lot exit" });
       }
       const ticks = (exitPrice * (selling ? 1 - 0.02 : 1 + 0.02)) / 0.05;
       const price = Math.max(0.05, (selling ? Math.floor(ticks) : Math.ceil(ticks)) * 0.05).toFixed(2);
@@ -348,7 +315,11 @@ const createFlattradeRouter = (
           orderPayload, { headers: { "Content-Type": "application/x-www-form-urlencoded" }, timeout: 10000 });
         if (response.data?.stat !== "Ok" || typeof response.data.norenordno !== "string" ||
             !response.data.norenordno) {
-          return res.status(502).json({
+          // An explicit rejection placed nothing, so the lot can be exited or protected again.
+          if (response.data?.stat === "Not_Ok") {
+            lotLedger.releaseExit(account, lotId, "Flattrade rejected the lot exit order");
+          }
+          return reply(502, {
             lot: lotLedger.get(account, lotId),
             message: "Lot exit was rejected or returned without a broker order ID",
           });
@@ -356,7 +327,7 @@ const createFlattradeRouter = (
         lotLedger.recordBrokerExit(account, lotId, intentId, response.data.norenordno,
           `${reason}: Flattrade accepted exit order ${response.data.norenordno}; fill unconfirmed`);
         if (reconciliationService) void reconciliationService.requestNow("lot_exit_submitted");
-        res.status(202).json({
+        return reply(202, {
           lot: lotLedger.get(account, lotId),
           brokerOrderId: response.data.norenordno,
           intentId,
@@ -366,18 +337,46 @@ const createFlattradeRouter = (
           protectionState: "RECONCILIATION_REQUIRED",
         });
         if (reconciliationService) void reconciliationService.requestNow("lot_exit_uncertain");
-        res.status(502).json({
+        return reply(502, {
           lot: lotLedger.get(account, lotId),
           message: "Lot exit status is uncertain; automatic reconciliation will resolve the submission",
         });
       }
     };
 
+    const sendResult = (res, result) => res.status(result.status).json(result.body);
+    router.post("/lots/exit", requireTradingEnabled, requireServerManagedTrading, async (req, res) => {
+      const { symbol, exchange, productType, lots: requested, ltp } = req.body || {};
+      const count = Number(requested);
+      if (typeof symbol !== "string" || !symbol || !Number.isSafeInteger(count) || count < 1) {
+        return res.status(400).json({ message: "A symbol and a whole number of lots (minimum 1) are required" });
+      }
+      const eligible = lotLedger.listBySymbol(lotAccount(), symbol).filter((lot) =>
+        lot.remainingQuantity > 0 && !isLotExitPending(lot) && lot.status !== "EXIT_COMPLETED" &&
+        (!exchange || lot.exchange === exchange) && (!productType || lot.productType === productType));
+      if (count > eligible.length) {
+        return res.status(409).json({
+          message: `Only ${eligible.length} lot(s) of ${symbol} are available to exit`,
+        });
+      }
+      const results = [];
+      for (const lot of eligible.slice(0, count)) {
+        const result = await performLotExit(lot.lotId, "Manual exit", ltp);
+        results.push({ lotId: lot.lotId, status: result.status, message: result.body.message });
+        if (result.status !== 202) break;
+      }
+      const submitted = results.filter((item) => item.status === 202).length;
+      const body = { requested: count, submitted, results };
+      if (submitted === 0) {
+        return res.status(results[0]?.status || 409).json({ ...body, message: results[0]?.message || "No lot exit was submitted" });
+      }
+      res.status(202).json(body);
+    });
     router.post("/lots/:lotId/exit", requireTradingEnabled, requireServerManagedTrading,
-      (req, res) => executeLotExit(req, res, req.params.lotId, "Manual exit", req.body?.ltp));
+      async (req, res) => sendResult(res, await performLotExit(req.params.lotId, "Manual exit", req.body?.ltp)));
     router.post("/lots/:lotId/trigger", requireTradingEnabled, requireServerManagedTrading,
-      (req, res) => executeLotExit(req, res, req.params.lotId,
-        req.body?.reason === "Target" ? "Target" : "Stop-loss", req.body?.ltp));
+      async (req, res) => sendResult(res, await performLotExit(req.params.lotId,
+        req.body?.reason === "Target" ? "Target" : "Stop-loss", req.body?.ltp)));
     router.delete("/lots/:lotId", (req, res) => {
       const account = serverManagedAccount ? (process.env.FLATTRADE_CLIENT_ID || "") : (req.query.FLATTRADE_CLIENT_ID || "");
       res.set("Cache-Control", "no-store").json({ removed: lotLedger.remove(account, req.params.lotId) });

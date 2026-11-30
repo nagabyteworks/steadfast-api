@@ -1,0 +1,101 @@
+// Splits a broker position into contract lots and reconciles them with the stored lot ledger.
+// Pure planning only: the route persists the result.
+
+const PENDING_STATUSES = ["EXIT_PENDING", "EXIT_PARTIALLY_FILLED"];
+
+export const isLotExitPending = (lot) => PENDING_STATUSES.includes(lot.status);
+
+const fillTimestamp = (value) => {
+  const match = typeof value === "string" &&
+    /^(\d{2})-(\d{2})-(\d{4}) (\d{2}):(\d{2}):(\d{2})$/.exec(value);
+  if (!match) return null;
+  const [, day, month, year, hour, minute, second] = match.map(Number);
+  return Date.UTC(year, month - 1, day, hour, minute, second);
+};
+
+const splitQuantity = (quantity, lotSize) => {
+  if (!Number.isSafeInteger(lotSize) || lotSize <= 0) return [quantity];
+  const parts = [];
+  for (let left = quantity; left > 0; left -= lotSize) parts.push(Math.min(lotSize, left));
+  return parts;
+};
+
+export const planLotSync = ({ position, trades, lotSize, existingLots }) => {
+  const net = Number(position.netqty);
+  const tsym = position.tsym;
+  const positionId = `${position.exch}:${position.prd}:${tsym}`;
+  const side = net > 0 ? "long" : "short";
+  const open = Math.abs(net);
+  const existingById = new Map<string, any>(existingLots.map((lot) => [lot.lotId, lot]));
+  const legacyPrefix = `${tsym}:legacy:L`;
+  const base = {
+    positionId, symbol: tsym, exchange: position.exch, productType: position.prd, side,
+  };
+
+  const entrySide = net > 0 ? "B" : "S";
+  const orders = new Map();
+  for (const fill of trades) {
+    if (fill?.tsym !== tsym || fill.exch !== position.exch || fill.prd !== position.prd ||
+        fill.trantype !== entrySide) continue;
+    const key = fill.norenordno || fill.flid;
+    const quantity = Number(fill.flqty);
+    const price = Number(fill.flprc);
+    if (!key || !Number.isSafeInteger(quantity) || quantity <= 0 || !Number.isFinite(price) || price <= 0) continue;
+    const order = orders.get(key) || { orderId: key, quantity: 0, value: 0, time: fillTimestamp(fill.fltm) };
+    order.quantity += quantity;
+    order.value += quantity * price;
+    orders.set(key, order);
+  }
+  const orderedEntries = [...orders.values()].sort((a, b) => (a.time ?? 0) - (b.time ?? 0));
+
+  const planned: any[] = [];
+  for (const lot of existingLots) {
+    if (lot.lotId.startsWith(legacyPrefix)) planned.push({ ...lot, legacy: true });
+  }
+  for (const entry of orderedEntries) {
+    splitQuantity(entry.quantity, lotSize).forEach((quantity, index) => {
+      const lotId = `${tsym}:${entry.orderId}:L${index + 1}`;
+      const existing = existingById.get(lotId);
+      const remainingQuantity = existing
+        ? Math.min(quantity, existing.remainingQuantity + Math.max(0, quantity - existing.quantity))
+        : quantity;
+      planned.push({
+        ...(existing || {}), ...base, lotId, quantity, remainingQuantity,
+        entryOrderId: entry.orderId, entryAveragePrice: entry.value / entry.quantity,
+        status: existing?.status || "OPEN", legacy: false,
+        entryTimestamp: existing?.entryTimestamp || entry.time,
+      });
+    });
+  }
+
+  // While an exit is in flight the broker may already show it before the ledger does.
+  const exitInFlight = existingLots.some(isLotExitPending);
+  const active = () => planned.reduce((sum, lot) => sum + lot.remainingQuantity, 0);
+  if (!exitInFlight && active() > open) {
+    let excess = active() - open;
+    for (const lot of planned) {
+      if (excess <= 0) break;
+      const trimmed = Math.min(lot.remainingQuantity, excess);
+      lot.remainingQuantity -= trimmed;
+      if (lot.remainingQuantity === 0) lot.status = "closed";
+      excess -= trimmed;
+    }
+  }
+  if (!exitInFlight && active() < open) {
+    // Quantity without a matching entry fill today, such as carried-forward positions.
+    let nextIndex = planned.filter((lot) => lot.lotId.startsWith(legacyPrefix)).length + 1;
+    for (const quantity of splitQuantity(open - active(), lotSize)) {
+      planned.push({
+        ...base, lotId: `${legacyPrefix}${nextIndex++}`, quantity, remainingQuantity: quantity,
+        entryOrderId: null, entryAveragePrice: Number(position.netavgprc) || null,
+        status: "OPEN", legacy: true,
+      });
+    }
+  }
+
+  const plannedIds = new Set(planned.map((lot) => lot.lotId));
+  const staleIds = existingLots
+    .filter((lot) => !plannedIds.has(lot.lotId) && lot.remainingQuantity > 0 && !isLotExitPending(lot))
+    .map((lot) => lot.lotId);
+  return { lots: planned, staleIds };
+};

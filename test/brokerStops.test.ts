@@ -1,0 +1,378 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { unlinkSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import axios from "./helpers/axios.js";
+import {
+  createBrokerStops, type BrokerStopRow, type BrokerStopSpec, type StopOrderObservation,
+} from "../src/services/brokerStops.js";
+
+const spec: BrokerStopSpec = {
+  symbol: "INDEX CE", lotId: null, instrument: "NFO|123", exchange: "NFO", product: "M",
+  lifecycle: "session:opening-fill", side: "long", quantity: 100, trigger: 90, target: 120, step: 10, tick: 0.05,
+};
+const account = { userid: "mock-account", usersession: "mock-session" };
+function snapshot(row: BrokerStopRow, changes: Partial<StopOrderObservation> = {}): StopOrderObservation {
+  return {
+    orderId: row.orderId, tsym: row.symbol, exch: row.exchange, prd: row.product,
+    side: row.side === "long" ? "S" : "B", quantity: row.quantity, filledQuantity: 0, averageFillPrice: null,
+    status: "TRIGGER_PENDING", remarks: row.remarks, triggerPrice: row.trigger, priceType: "SL-LMT",
+    price: row.trigger + (row.side === "long" ? -1 : 1), ...changes,
+  };
+}
+function fixture(t) {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const calls: { action: string; fields: Record<string, string> }[] = [];
+  let trading = true;
+  const options = {
+    db, getSession: () => account, tradingEnabled: () => trading,
+    request: async (action, fields) => {
+      calls.push({ action, fields });
+      return action === "PlaceOrder" ? { stat: "Ok", norenordno: `order-${calls.length}` } : { stat: "Ok", result: fields.norenordno };
+    },
+  };
+  const stops = createBrokerStops(options);
+  const ready = async (input = spec) => {
+    const placed = await stops.arm(input);
+    await stops.observe([snapshot(placed)]);
+    return stops.get(input.symbol, input.lotId);
+  };
+  return { db, calls, stops, options, ready, disableTrading: () => { trading = false; } };
+}
+
+test("places a protective stop then advances every crossed milestone on the same ID only after confirmation", async t => {
+  const { stops, calls } = fixture(t);
+  const requested = await stops.arm(spec);
+  assert.equal(requested.state, "placing");
+  assert.deepEqual(calls[0].fields, {
+    uid: account.userid, actid: account.userid, exch: "NFO", tsym: spec.symbol, qty: "100", prc: "89.00",
+    trgprc: "90.00", prctyp: "SL-LMT", ret: "DAY", prd: "M", trantype: "S", ordersource: "API", remarks: requested.remarks,
+  });
+  await assert.rejects(stops.advance(requested, 120), /unconfirmed/);
+  const [armed] = await stops.observe([snapshot(requested)]);
+  assert.equal((await stops.advance(armed, 85)).state, "armed");
+  assert.equal(calls.length, 1, "broker, not the application, executes SL hits");
+  const [first, duplicate] = await Promise.allSettled([stops.advance(armed, 144), stops.advance(armed, 144)]);
+  assert.equal(first.status, "fulfilled");
+  assert.equal(duplicate.status, "rejected");
+  assert.deepEqual(calls[1], { action: "ModifyOrder", fields: {
+    uid: account.userid, exch: "NFO", tsym: spec.symbol, qty: "100", prc: "139.00",
+    ret: "DAY", prctyp: "SL-LMT", trgprc: "140.00", norenordno: requested.orderId,
+  } });
+  assert.equal((await stops.observe([snapshot(armed)]))[0].state, "modifying");
+  const [moved] = await stops.observe([snapshot(armed, { triggerPrice: "140.00", price: "139.00" })]);
+  assert.equal(moved.target, 150);
+  assert.equal(moved.trigger, 140);
+  assert.equal(moved.state, "armed");
+  const edited = await stops.edit(moved, { target: 151, step: 2 });
+  assert.equal(calls.length, 2, "virtual-only edits do not change the broker order");
+  await stops.resize(edited, 125);
+  assert.equal(calls[2].fields.qty, "125");
+  assert.equal(calls[2].fields.norenordno, armed.orderId);
+});
+
+test("short milestones and marketable buy exit use tick-aligned prices on the original order", async t => {
+  const { stops, calls, ready } = fixture(t);
+  const short = await ready({ ...spec, side: "short", exchange: "BFO", instrument: "BFO|145", trigger: 110, target: 80, tick: 0.25 });
+  assert.equal(calls[0].fields.trantype, "B");
+  assert.equal(calls[0].fields.prc, "111.00");
+  await stops.advance(short, 69);
+  assert.equal(calls[1].fields.trgprc, "70.00");
+  assert.equal(calls[1].fields.prc, "71.00");
+  const [advanced] = await stops.observe([snapshot(short, { triggerPrice: 70, price: 71 })]);
+  assert.equal(advanced.target, 60);
+  await stops.exit(advanced, 71);
+  assert.equal(calls[2].fields.prc, "72.50");
+  assert.equal(calls[2].fields.prctyp, "LMT");
+  assert.ok(!("trgprc" in calls[2].fields));
+  assert.equal(calls[2].fields.norenordno, short.orderId);
+  assert.equal((await stops.observe([snapshot(advanced)]))[0].state, "exiting");
+});
+
+test("blocks invalid terms, gates submission, and excludes overlapping lot/aggregate claims", async t => {
+  const { stops, calls, disableTrading } = fixture(t);
+  for (const edit of [{ trigger: 0.9 }, { tick: undefined }, { tick: 0.001 }, { tick: 0.3 },
+    { instrument: "BFO|123" }, { step: Infinity }, { trigger: 120 }, { quantity: -1 }]) {
+    await assert.rejects(stops.arm({ ...spec, ...edit }));
+  }
+  assert.equal(calls.length, 0);
+  const lots = await Promise.all([stops.arm({ ...spec, lotId: "A" }), stops.arm({ ...spec, lotId: "B" })]);
+  assert.equal(stops.list(spec.symbol).length, 2);
+  await assert.rejects(stops.arm({ ...spec, lotId: "A" }), /owns/);
+  await assert.rejects(stops.arm(spec), /owns/);
+  await stops.observe(lots.map(row => snapshot(row)));
+  await assert.rejects(stops.exit(stops.get(spec.symbol, "A"), 115, 10), /aggregate/);
+  disableTrading();
+  await assert.rejects(stops.disable(stops.get(spec.symbol, "B")), /disabled/);
+  assert.equal(calls.length, 2);
+});
+
+test("commits intent before I/O, never resends an ambiguous placement, rediscovers it only by unique broker tag", async t => {
+  const { db, options } = fixture(t);
+  let attempt = 0;
+  const failing = createBrokerStops({ ...options, request: async (_action, fields) => {
+    attempt++;
+    const durable = db.prepare("SELECT data FROM broker_stop").get();
+    assert.equal(JSON.parse(String(durable.data)).remarks, fields.remarks);
+    throw new Error("mock timeout");
+  } });
+  await assert.rejects(failing.arm(spec), /uncertain/);
+  const restart = createBrokerStops(options);
+  const pending = restart.get(spec.symbol, null);
+  assert.equal(pending.state, "uncertain");
+  await assert.rejects(restart.arm(spec), /owns/);
+  const recovered = snapshot(pending, { orderId: "original" });
+  await restart.observe([{ ...recovered, remarks: "manual" }]);
+  await restart.observe([{ ...recovered, tsym: "different" }]);
+  await restart.observe([recovered, { ...recovered, orderId: "other" }]);
+  assert.equal(restart.get(spec.symbol, null).orderId, null);
+  const [row] = await restart.observe([recovered]);
+  assert.equal(row.orderId, "original");
+  assert.equal(row.state, "armed");
+  assert.equal(attempt, 1);
+});
+
+test("definite placement rejection releases ownership; gateway failures do not", async t => {
+  const { options } = fixture(t);
+  const rejected = createBrokerStops({ ...options, request: async () => ({ stat: "Not_Ok", emsg: "Rejected: invalid quantity" }) });
+  await assert.rejects(rejected.arm(spec), { code: "BROKER_REJECTED", status: 502 });
+  assert.equal(rejected.get(spec.symbol, null), null);
+  const ambiguous = createBrokerStops({ ...options, request: async () => ({ stat: "Not_Ok", emsg: "Gateway timeout" }) });
+  await assert.rejects(ambiguous.arm(spec), { code: "BROKER_UNCERTAIN", status: 502 });
+  assert.equal(ambiguous.list().length, 1);
+});
+
+test("lost modification response never authorizes a duplicate: only fresh matching order terms recover it", async t => {
+  const { options, ready } = fixture(t);
+  const row = await ready();
+  let modified = 0;
+  const restart = createBrokerStops({ ...options, request: async () => { modified++; throw new Error("offline"); } });
+  await restart.observe([snapshot(row)]);
+  await assert.rejects(restart.advance(row, 120), /uncertain/);
+  const pending = restart.get(row.symbol, null);
+  await assert.rejects(restart.advance(pending, 120), /busy/);
+  await restart.observe([snapshot(row)]);
+  assert.equal(restart.get(row.symbol, null).state, "uncertain");
+  const match = snapshot(row, { triggerPrice: 120, price: 119 });
+  await restart.observe([match], undefined, pending.pending.since - 10);
+  assert.equal(restart.get(row.symbol, null).trigger, 90);
+  const [recovered] = await restart.observe([match]);
+  assert.equal(recovered.trigger, 120);
+  assert.equal(recovered.state, "armed");
+  assert.equal(modified, 1);
+});
+
+test("cancel acknowledgement retains ownership; durable terminal survives callback failure and database reopen", async t => {
+  const path = `.broker-stops-${randomUUID()}.sqlite`;
+  let db = new DatabaseSync(path);
+  t.after(() => { db.close(); unlinkSync(path); });
+  const options = {
+    getSession: () => account, tradingEnabled: () => true,
+    request: async (action) => action === "PlaceOrder" ? { stat: "Ok", norenordno: "one" } : { stat: "Ok", result: "one" },
+  };
+  let stops = createBrokerStops({ db, ...options });
+  const row = await stops.arm(spec);
+  const [armed] = await stops.observe([snapshot(row)]);
+  await stops.disable(armed);
+  assert.equal((await stops.observe([snapshot(armed)]))[0].state, "cancelling");
+  await assert.rejects(stops.observe([snapshot(armed, { status: "CANCELED" })], () => {
+    assert.equal(stops.get(spec.symbol, null).state, "terminal");
+    throw new Error("virtual handoff failed");
+  }), /handoff failed/);
+  db.close();
+  db = new DatabaseSync(path);
+  stops = createBrokerStops({ db, ...options });
+  assert.equal(stops.get(spec.symbol, null).terminal.status, "CANCELED");
+  await assert.rejects(stops.arm(spec), /owns/);
+  const handled: string[] = [];
+  await stops.observe([], (_row, event) => { handled.push(`${event.orderId}:${event.role}`); });
+  await stops.observe([], () => assert.fail("duplicate terminal callback"));
+  assert.deepEqual(handled, ["one:primary"]);
+  const replacement = await stops.arm(spec);
+  assert.notEqual(replacement.id, row.id);
+  await assert.rejects(stops.exit(armed, 110), /stale/);
+});
+
+test("triggered orders cannot trail: manual close after partial fill converts remaining with the broker's TOTAL quantity", async t => {
+  const { stops, calls, ready, options } = fixture(t);
+  const armed = await ready();
+  const restart = createBrokerStops(options);
+  await assert.rejects(restart.exit(armed, 90), /stale/);
+  const [part] = await restart.observe([snapshot(armed, { status: "PARTIALLY_FILLED", filledQuantity: 25, averageFillPrice: 90 })]);
+  assert.equal(part.filledQuantity, 25);
+  await assert.rejects(restart.advance(part, 120), /busy/);
+  await assert.rejects(restart.exit(part, 90, 50), /untriggered/);
+  await assert.rejects(restart.exit(part, 90, 100), /quantity/);
+  await restart.exit(part, 90, 75);
+  assert.equal(calls[1].fields.qty, "100");
+  assert.equal(calls[1].fields.norenordno, armed.orderId);
+  assert.equal(calls[1].fields.prctyp, "LMT");
+  assert.equal(stops.list().length, 1);
+});
+
+test("a split retains the original remainder and never places the selected exit from an ack or stale/wrong order terms", async t => {
+  const { stops, calls, ready, options } = fixture(t);
+  const row = await ready();
+  await stops.exit(row, 110, 25, "selected-lot-2");
+  assert.equal(calls[1].fields.qty, "75");
+  assert.equal(calls[1].fields.prctyp, "SL-LMT");
+  assert.equal(calls[1].fields.norenordno, row.orderId);
+  await stops.observe([snapshot(row)]);
+  await stops.observe([snapshot(row, { quantity: 75, triggerPrice: 80 })]);
+  const restart = createBrokerStops(options);
+  assert.equal(restart.get(spec.symbol, null).partial.selectedLotId, "selected-lot-2");
+  const reduced = snapshot(row, { quantity: 75 });
+  await Promise.all([restart.observe([reduced]), stops.observe([reduced])]);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].action, "PlaceOrder");
+  assert.equal(calls[2].fields.qty, "25");
+  assert.equal(calls[2].fields.prctyp, "LMT");
+  const splitting = restart.get(spec.symbol, null);
+  assert.equal(splitting.orderId, row.orderId);
+  assert.equal(splitting.quantity, 75);
+  assert.equal(splitting.partial.orderId, "order-3");
+  await assert.rejects(restart.exit(splitting, 107), /busy/);
+  const child = { ...reduced, orderId: splitting.partial.orderId, quantity: 25, filledQuantity: 25,
+    status: "COMPLETE", averageFillPrice: 110, remarks: splitting.partial.remarks, priceType: "LMT" };
+  let delivered = 0;
+  const [rearmed] = await restart.observe([reduced, child], (current, event) => {
+    delivered++;
+    assert.equal(current.partial.selectedLotId, "selected-lot-2");
+    assert.equal(event.role, "partial_exit");
+  });
+  assert.equal(delivered, 1);
+  assert.equal(rearmed.state, "armed");
+  assert.equal(rearmed.quantity, 75);
+  assert.equal(rearmed.orderId, row.orderId);
+});
+
+test("partly cancelled child blocks automatic action and reports uncovered quantity until the original order terminates", async t => {
+  const { stops, ready } = fixture(t);
+  const row = await ready();
+  await stops.exit(row, 115, 50);
+  const reduced = snapshot(row, { quantity: 50 });
+  const [split] = await stops.observe([reduced]);
+  const child = { ...reduced, orderId: split.partial.orderId, status: "CANCELLED", filledQuantity: 10, averageFillPrice: 114 };
+  const events: string[] = [];
+  const callback = (_row, event) => { events.push(event.role); };
+  const [blocked] = await stops.observe([reduced, child], callback);
+  assert.equal(blocked.state, "uncertain");
+  assert.equal(blocked.partial.uncoveredQuantity, 40);
+  await assert.rejects(stops.advance(blocked, 130), /busy/);
+  await stops.observe([{ ...reduced, status: "CANCELLED" }, child], callback);
+  assert.deepEqual(events, ["partial_exit", "primary"]);
+  assert.equal(stops.list().length, 0);
+});
+
+test("primary fill during split never loses ownership of the outstanding child or places another exit", async t => {
+  const { stops, calls, ready } = fixture(t);
+  const row = await ready();
+  await stops.exit(row, 110, 25);
+  const reduced = snapshot(row, { quantity: 75 });
+  const [split] = await stops.observe([reduced]);
+  const done = { ...reduced, status: "COMPLETE", filledQuantity: 75, averageFillPrice: 90 };
+  const callbacks: string[] = [];
+  const handle = (_row, order) => { callbacks.push(order.role); };
+  await stops.observe([done], handle);
+  assert.equal(stops.get(row.symbol, null).state, "terminal");
+  assert.deepEqual(callbacks, []);
+  await stops.observe([{
+    ...done, quantity: 25, filledQuantity: 25, orderId: split.partial.orderId, remarks: split.partial.remarks,
+  }], handle);
+  assert.deepEqual(callbacks, ["partial_exit", "primary"]);
+  assert.equal(stops.list().length, 0);
+  assert.equal(calls.length, 3);
+});
+
+test("broker activation racing a split prevents second submission even after an out-of-order trigger-pending observation", async t => {
+  const { stops, calls, ready } = fixture(t);
+  const row = await ready();
+  await stops.exit(row, 110, 25);
+  await stops.observe([snapshot(row, { quantity: 75, status: "OPEN" })]);
+  await stops.observe([snapshot(row, { quantity: 75 })]);
+  assert.equal(calls.length, 2);
+  assert.equal(stops.list()[0].partial.uncoveredQuantity, 25);
+});
+
+test("disabled trading between split legs never sends a stale second order", async t => {
+  const { stops, calls, ready, disableTrading } = fixture(t);
+  const row = await ready();
+  await stops.exit(row, 110, 25);
+  disableTrading();
+  const [blocked] = await stops.observe([snapshot(row, { quantity: 75 })]);
+  assert.equal(calls.length, 2);
+  assert.equal(blocked.state, "uncertain");
+  assert.equal(blocked.partial.uncoveredQuantity, 25);
+  assert.equal(blocked.quantity, 75);
+});
+
+test("rechecks live position reservations before splitting and retains ownership on validation failure", async t => {
+  const { options, ready, calls } = fixture(t);
+  const row = await ready();
+  const stops = createBrokerStops({ ...options, beforePartialExit: async current => {
+    assert.equal(current.quantity, 75);
+    assert.equal(current.partial.quantity, 25);
+    assert.equal(current.orderId, row.orderId);
+    return false;
+  } });
+  await stops.observe([snapshot(row)]);
+  await stops.exit(row, 110, 25);
+  const [blocked] = await stops.observe([snapshot(row, { quantity: 75 })]);
+  assert.equal(calls.length, 2);
+  assert.equal(blocked.state, "uncertain");
+  assert.equal(blocked.partial.uncoveredQuantity, 25);
+  assert.match(blocked.message, /could not verify/);
+});
+
+test("a terminal observation wins the race with a slow partial exit validation", async t => {
+  const { options, ready, calls } = fixture(t);
+  const row = await ready();
+  let resume: () => void;
+  const stops = createBrokerStops({ ...options, beforePartialExit: () => new Promise<void>(resolve => { resume = resolve; }) });
+  await stops.observe([snapshot(row)]);
+  await stops.exit(row, 110, 25);
+  const current = snapshot(row, { quantity: 75 });
+  const waiting = stops.observe([current]);
+  assert.ok(resume);
+  await stops.observe([{ ...current, status: "CANCELLED" }], () => {});
+  resume();
+  await waiting;
+  assert.equal(calls.length, 2);
+  assert.equal(stops.list().length, 0);
+});
+
+test("does not adopt a regressive fill or release a malformed COMPLETE order", async t => {
+  const { stops, ready } = fixture(t);
+  const row = await ready();
+  const partial = { status: "PARTIALLY_FILLED", filledQuantity: 25, averageFillPrice: 91 };
+  await stops.observe([snapshot(row, partial)]);
+  await stops.observe([snapshot(row)]);
+  assert.equal(stops.list()[0].state, "uncertain");
+  assert.equal(stops.list()[0].filledQuantity, 25);
+  await stops.observe([snapshot(row, { ...partial, status: "COMPLETE" })], () => assert.fail("not filled"));
+  assert.equal(stops.list().length, 1);
+  let handled = false;
+  await stops.observe([snapshot(row, { ...partial, status: "CANCELLED" })], (_row, event) => {
+    handled = true;
+    assert.equal(event.filledQuantity, 25);
+  });
+  assert.ok(handled);
+  assert.equal(stops.list().length, 0);
+});
+
+test("wire format form-escapes special symbols and session once, without double-encoding jData.tsym", async t => {
+  const { db } = fixture(t);
+  const symbol = "M&M +CE";
+  const mock = t.mock.method(axios, "post", async (url, body) => {
+    assert.match(url, /\/PlaceOrder$/);
+    const form = new URLSearchParams(body);
+    assert.equal(JSON.parse(form.get("jData")).tsym, symbol);
+    assert.equal(form.get("jKey"), "a+b&c");
+    return { data: { stat: "Ok", norenordno: "mocked" } };
+  });
+  const stops = createBrokerStops({ db, getSession: () => ({ ...account, usersession: "a+b&c" }), tradingEnabled: () => true });
+  await stops.arm({ ...spec, symbol });
+  assert.equal(mock.mock.callCount(), 1);
+});

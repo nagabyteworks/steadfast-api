@@ -5,6 +5,7 @@ import { validateRule } from "../stores/riskStore.js";
 import { reconstructOpeningFill } from "../domain/positionLifecycle.js";
 import { asBook, getOrderState } from "../services/reconciliationService.js";
 import { isFreshQuote } from "../domain/quoteFreshness.js";
+import type { TrailingProtection } from "../services/trailingProtection.js";
 
 const BROKER = "https://piconnect.flattrade.in/PiConnectAPI";
 const FORM = { "Content-Type": "application/x-www-form-urlencoded" };
@@ -100,12 +101,30 @@ async function submitExit(session, position, ltp) {
 }
 
 const createRiskRouter = ({ store, getSession, internalToken, reconciliationService = null,
+  protection = null as TrailingProtection | null,
   notifyChange = () => {},
   tradingEnabled = () => process.env.TRADING_ENABLED === "true",
   tradingDay = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date()) }) => {
   const router = express.Router();
   const internal = requireInternalToken(internalToken);
   const noStore = (res) => res.set("Cache-Control", "no-store");
+  const locked = handler => async (req, res) => {
+    try {
+      if (protection) return await protection.exclusive(req.params.tsym, () => handler(req, res));
+      return await handler(req, res);
+    } catch (error) {
+      return res.status(error.status || 502).json({ message: error.status ? error.message : "Broker protection could not be verified" });
+    }
+  };
+  const blockVirtual = symbol => protection && (protection.lotWise(symbol) || protection.ownsSymbol(symbol) ||
+    store.get(symbol)?.mode === "target_trail" || protection.isBusy(symbol));
+  router.put("/lot-wise/:tsym", locked(async (req, res) => {
+    if (!tradingEnabled() || !protection) return res.status(403).json({ message: "Flattrade trading is disabled" });
+    if (typeof req.body?.enabled !== "boolean") return res.status(400).json({ message: "Boolean enabled is required" });
+    await protection.setLotWise(req.params.tsym, req.body.enabled);
+    notifyChange();
+    return noStore(res).json({ enabled: req.body.enabled });
+  }));
 
   router.get("/rules", (req, res) => {
     try {
@@ -115,6 +134,9 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
       }
       return noStore(res).json({
         rules: store.list(),
+        brokerStops: (protection?.stops.list() ?? []).map(({ symbol, lotId, trigger, target, step, state, orderId, message }) =>
+          ({ symbol, lotId, trigger, target, step, state, orderId, message })),
+        lotWiseSymbols: protection ? store.lotWiseSymbols(protection.account) : [],
         reconciliation: store.listReconciliation(session?.userid || null),
         reconciliationStatus: reconciliationService?.getStatus() ?? null,
       });
@@ -129,9 +151,13 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
     }
   });
 
-  router.post("/rules/:tsym/:operation(default|manual)", async (req, res) => {
+  router.post("/rules/:tsym/:operation(default|manual)", locked(async (req, res) => {
     const { stopPoints, targetPoints, trailPoints, trailingStop, targetTrailing, monitor, kind } = req.body || {};
     const manual = req.params.operation === "manual";
+    if (protection?.ownsSymbol(req.params.tsym)) {
+      return res.status(409).json({ message: "Edit the active broker protection instead of replacing its configuration" });
+    }
+    if (protection && targetTrailing && !tradingEnabled()) return res.status(403).json({ message: "Trading is disabled" });
     const isPositive = (value) => typeof value === "number" && Number.isFinite(value) && value > 0;
     if ((stopPoints !== null && !isPositive(stopPoints)) || (targetPoints !== null && !isPositive(targetPoints)) ||
         (stopPoints === null && targetPoints === null) || typeof trailingStop !== "boolean" ||
@@ -172,6 +198,9 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
     }
     try {
       const { position, opening } = await reconcilePosition(session, req.params.tsym, tradingDay());
+      if (protection && targetTrailing && !opening.legacy && !store.get(req.params.tsym)) {
+        store.clearMissingConfiguration(session.userid, req.params.tsym);
+      }
       const sign = opening.side === "long" ? 1 : -1;
       const round = (value) => Number(value.toFixed(2));
       const rule = validateRule(req.params.tsym, {
@@ -184,6 +213,9 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
       const saved = manual
         ? store.saveManual(session.userid, position.prd, opening, rule, expectedRev, kind)
         : store.saveDefault(session.userid, position.prd, opening, rule, expectedRev);
+      if (protection && saved.mode === "target_trail") {
+        await protection.configureRule(saved, await protection.load(saved.tsym));
+      }
       notifyChange();
       noStore(res).json(saved);
     } catch (error) {
@@ -198,18 +230,22 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
       return failReconciliation(session.userid, reason,
         error.status || (error.message.startsWith("Position needs reconciliation:") ? 409 : 502));
     }
-  });
+  }));
 
   router.put("/rules/:tsym", (req, res) =>
     res.status(409).json({ message: "Create protection using reconciled default or manual rules" }));
 
   // Partial edit applied to the latest stored state, so a trailing stop that moved since the
   // browser last refreshed is never overwritten by a stale value.
-  router.patch("/rules/:tsym", (req, res) => {
+  router.patch("/rules/:tsym", locked(async (req, res) => {
     try {
       const existing = store.get(req.params.tsym);
       if (!existing || existing.status !== "armed") return res.status(404).json({ message: "No armed rule for this position" });
       const patch = req.body || {};
+      const managed = protection?.ownsSymbol(req.params.tsym);
+      if (protection && (managed || patch.mode === "target_trail") && !tradingEnabled()) {
+        return res.status(403).json({ message: "Trading is disabled" });
+      }
       if ("rev" in patch && (!Number.isSafeInteger(patch.rev) || patch.rev !== existing.rev)) {
         return res.status(409).json({ message: "Risk rule revision changed; refresh before updating it" });
       }
@@ -221,6 +257,16 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
       if ("slDelta" in patch) merged.slPrice = shift(merged.slPrice, patch.slDelta);
       if ("targetDelta" in patch) merged.targetPrice = shift(merged.targetPrice, patch.targetDelta);
       const rule = validateRule(req.params.tsym, merged);
+      if (protection && managed && patch.mode === "static") {
+        await protection.disableSymbol(req.params.tsym);
+        if (existing.monitor !== rule.monitor) store.save({ ...existing, monitor: rule.monitor });
+        notifyChange();
+        return noStore(res).status(202).json(store.get(req.params.tsym));
+      }
+      if (protection && rule.mode === "target_trail" && Object.keys(patch).some(k => !["rev", "monitor"].includes(k))) {
+        if (rule.slPrice == null) return res.status(409).json({ message: "Broker target trailing requires a fixed stop-loss" });
+        await protection.configureRule(rule, await protection.load(rule.tsym));
+      }
       const rev = store.save(rule);
       console.log(`Risk rule saved: ${rule.tsym} monitor=${rule.monitor} mode=${rule.mode} sl=${rule.slPrice} target=${rule.targetPrice} trail=${rule.trailPoints} rev=${rev}`);
       notifyChange();
@@ -228,9 +274,12 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
     } catch (error) {
       res.status(error.status || 500).json({ message: error.status ? error.message : "Unable to update the rule" });
     }
-  });
+  }));
 
   router.delete("/rules/:tsym", (req, res) => {
+    if (protection?.ownsSymbol(req.params.tsym) || protection?.isBusy(req.params.tsym)) {
+      return res.status(409).json({ message: "Disable broker protection and confirm cancellation before removing the rule" });
+    }
     const removed = store.remove(req.params.tsym);
     try {
       const session = getSession();
@@ -246,15 +295,21 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
 
   // ===> Internal endpoints used by the WebSocket service
   // Rules monitored by the browser (monitor = "ui") are never handed to the WebSocket service.
-  router.get("/internal/rules", internal, (req, res) =>
-    noStore(res).json({ rules: store.list().filter((rule) => rule.status === "armed" && rule.monitor === "server") }));
+  router.get("/internal/rules", internal, (req, res) => {
+    const rules = store.list().filter(rule => rule.status === "armed" && rule.monitor === "server" && !blockVirtual(rule.tsym));
+    const milestones = (protection?.stops.list() ?? []).filter(row => row.state === "armed" && protection.canAdvance(row)).map(row => ({
+      tsym: `@stop:${row.id}`, instrument: row.instrument, side: row.side, mode: "static",
+      slPrice: null, targetPrice: row.target, rev: row.version, monitor: "server", requireExchange: true,
+    }));
+    noStore(res).json({ rules: [...rules, ...milestones] });
+  });
 
   router.post("/internal/progress", internal, (req, res) => {
     const { tsym, rev, slPrice, targetPrice } = req.body || {};
     const valid = typeof tsym === "string" && Number.isSafeInteger(rev) && Number.isFinite(slPrice) &&
       (targetPrice === null || Number.isFinite(targetPrice));
     if (!valid) return res.status(400).json({ message: "Invalid progress update" });
-    const applied = store.updateProgress(tsym, rev, slPrice, targetPrice);
+    const applied = !blockVirtual(tsym) && store.updateProgress(tsym, rev, slPrice, targetPrice);
     console.log(`Risk trailing progress for ${tsym}: sl=${slPrice} target=${targetPrice} rev=${rev} applied=${applied}`);
     noStore(res).json({ applied });
   });
@@ -275,6 +330,24 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
         !Number.isSafeInteger(rev)) {
       return res.status(400).json({ message: "Invalid trigger" });
     }
+    if (protection && tsym.startsWith("@stop:")) {
+      const row = protection.stops.list().find(s => `@stop:${s.id}` === tsym);
+      if (monitor !== "server" || reason !== "Target" || !row || req.body.instrument !== row.instrument || row.version !== rev ||
+          !isFreshQuote(quoteAt) || !tradingEnabled() || !protection.canAdvance(row)) {
+        return noStore(res).json({ handled: false });
+      }
+      try {
+        // The feed can cross several sibling targets on the same tick. Each
+        // modification claims its own persisted order version, not the symbol.
+        await protection.stops.advance(row, ltp);
+        notifyChange();
+        return noStore(res).json({ handled: true });
+      } catch (error) {
+        console.error("Broker stop modification not confirmed", { symbol: row.symbol, code: error.code });
+        return res.status(error.status || 502).json({ message: error.status ? error.message : "Broker stop modification not confirmed" });
+      }
+    }
+    if (blockVirtual(tsym)) return noStore(res).json({ handled: false });
     const rule = store.get(tsym);
     if (rule?.monitor !== monitor || rev !== rule.rev) {
       return noStore(res).json({ handled: false });

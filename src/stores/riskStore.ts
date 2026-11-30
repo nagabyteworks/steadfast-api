@@ -68,6 +68,13 @@ function createRiskStore(directory) {
   fs.closeSync(fs.openSync(file, "a", 0o600));
   fs.chmodSync(file, 0o600);
   const db = new DatabaseSync(file);
+  db.exec(`CREATE TABLE IF NOT EXISTS lot_wise_symbol (
+    account TEXT NOT NULL, symbol TEXT NOT NULL, PRIMARY KEY(account,symbol));
+    CREATE TABLE IF NOT EXISTS trailing_entry (
+    account TEXT NOT NULL, order_id TEXT NOT NULL, symbol TEXT NOT NULL, settings TEXT NOT NULL,
+    expires_at INTEGER NOT NULL, PRIMARY KEY(account,order_id));
+    CREATE TABLE IF NOT EXISTS trailing_lot_opt_out (
+    account TEXT NOT NULL, lot_id TEXT NOT NULL, lifecycle TEXT NOT NULL, PRIMARY KEY(account,lot_id))`);
   db.exec(`CREATE TABLE IF NOT EXISTS risk_rule (
     tsym TEXT PRIMARY KEY, instrument TEXT NOT NULL, side TEXT NOT NULL, entry REAL NOT NULL,
     mode TEXT NOT NULL, sl_price REAL, sl_points REAL, target_price REAL, trail_points REAL,
@@ -170,6 +177,45 @@ function createRiskStore(directory) {
     previous.opening_fill_id === opening.openingFillId && previous.opening_price === opening.openingPrice;
 
   return {
+    db,
+    lotWiseSymbols(account: string): string[] {
+      return db.prepare("SELECT symbol FROM lot_wise_symbol WHERE account=? ORDER BY symbol")
+        .all(account).map(row => String(row.symbol));
+    },
+    setLotWise(account: string, symbol: string, enabled: boolean) {
+      if (enabled) db.prepare("INSERT OR IGNORE INTO lot_wise_symbol VALUES (?,?)").run(account, symbol);
+      else db.prepare("DELETE FROM lot_wise_symbol WHERE account=? AND symbol=?").run(account, symbol);
+    },
+    trackEntry(account: string, orderId: string, symbol: string, settings) {
+      db.prepare("INSERT INTO trailing_entry VALUES (?,?,?,?,?)")
+        .run(account, orderId, symbol, JSON.stringify(settings), nextExpiry(Date.now()));
+    },
+    bindEntry(account: string, tag: string, orderId: string) {
+      db.prepare("UPDATE trailing_entry SET order_id=? WHERE account=? AND order_id=?").run(orderId, account, tag);
+    },
+    trailingEntries(account: string) {
+      return db.prepare("SELECT order_id,symbol,settings FROM trailing_entry WHERE account=? AND expires_at>?")
+        .all(account, Date.now()).map(row => ({ orderId: String(row.order_id), symbol: String(row.symbol),
+          settings: JSON.parse(String(row.settings)) }));
+    },
+    forgetEntry(account: string, orderId: string) {
+      db.prepare("DELETE FROM trailing_entry WHERE account=? AND order_id=?").run(account, orderId);
+    },
+    disableEntryLot(account: string, lotId: string, lifecycle: string) {
+      db.prepare("INSERT OR REPLACE INTO trailing_lot_opt_out VALUES (?,?,?)").run(account, lotId, lifecycle);
+    },
+    lotOptedOut(account: string, lotId: string, lifecycle: string) {
+      return !!db.prepare("SELECT 1 FROM trailing_lot_opt_out WHERE account=? AND lot_id=? AND lifecycle=?")
+        .get(account, lotId, lifecycle);
+    },
+    clearMissingConfiguration(account: string, symbol: string) {
+      db.prepare(`DELETE FROM risk_reconciliation WHERE account=? AND tsym=? AND
+        reason='Open position has no saved protection configuration to restore'`).run(account, symbol);
+    },
+    restoreVirtualLevels(symbol: string, sl: number, target: number) {
+      db.prepare(`UPDATE risk_rule SET mode='static', trail_points=NULL, sl_price=?, target_price=?,
+        rev=rev+1, updated_at=? WHERE tsym=? AND mode='target_trail'`).run(sl, target, Date.now(), symbol);
+    },
     get(tsym) {
       const row = selectOne.get(tsym, Date.now());
       return row ? toRule(row) : null;

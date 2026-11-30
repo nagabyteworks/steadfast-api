@@ -18,6 +18,9 @@ function createLotLedger(directory) {
   fs.closeSync(fs.openSync(file, "a", 0o600));
   fs.chmodSync(file, 0o600);
   const db = new DatabaseSync(file);
+  db.exec(`CREATE TABLE IF NOT EXISTS protective_fill (
+    account TEXT NOT NULL, order_id TEXT NOT NULL, filled INTEGER NOT NULL, value REAL NOT NULL,
+    PRIMARY KEY(account,order_id))`);
   db.exec(`CREATE TABLE IF NOT EXISTS lot_position (
     lot_id TEXT PRIMARY KEY,
     position_id TEXT NOT NULL,
@@ -155,6 +158,39 @@ function createLotLedger(directory) {
   });
 
   return {
+    applyProtectiveFill(account: string, positionId: string, symbol: string, lotId: string | null,
+      orderId: string, filled: number, average: number) {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const prior = db.prepare("SELECT filled,value FROM protective_fill WHERE account=? AND order_id=?")
+          .get(account, orderId);
+        const delta = filled - Number(prior?.filled ?? 0);
+        if (delta > 0) {
+          const value = filled * average;
+          const price = (value - Number(prior?.value ?? 0)) / delta;
+          if (!Number.isFinite(price) || price <= 0) throw new Error("Invalid broker stop execution price");
+          const eligible = this.listBySymbol(account, symbol).filter(lot => lot.positionId === positionId &&
+            (lotId === null || lot.lotId === lotId) && lot.remainingQuantity > 0 && !lot.executionIntentId);
+          let left = delta;
+          for (const lot of eligible) {
+            const slice = Math.min(left, lot.remainingQuantity);
+            if (!this.updateExitFill(account, lot.lotId, slice, price, "EXIT_PARTIALLY_FILLED", `Broker stop ${orderId} filled`)) {
+              throw new Error("Broker stop fill disagrees with remaining lot quantity");
+            }
+            if (!lot.exitOrderIds.includes(orderId)) db.prepare("UPDATE lot_position SET exit_order_ids=? WHERE account=? AND lot_id=?")
+              .run(JSON.stringify([...lot.exitOrderIds, orderId]), account, lot.lotId);
+            left -= slice;
+            if (!left) break;
+          }
+          if (left) throw new Error("Broker stop fill exceeds available ledger quantity");
+          db.prepare("INSERT OR REPLACE INTO protective_fill VALUES (?,?,?,?)").run(account, orderId, filled, value);
+        }
+        db.exec("COMMIT");
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+    },
     list(account) {
       return selectAll.all(account || "").map(toLot);
     },
@@ -301,7 +337,7 @@ function createLotLedger(directory) {
         .run(remaining, newExitAverage, JSON.stringify(previousExitIds),
           realized, nextStatus,
           remaining === 0 ? "CLOSED" : "PROTECTED",
-          remaining === 0 ? 0 : lot.reservedQuantity - filledQuantity,
+          Math.max(0, lot.reservedQuantity - filledQuantity),
           message, remaining === 0 ? now : lot.exitTimestamp,
           now, account || "", lotId).changes > 0;
     },

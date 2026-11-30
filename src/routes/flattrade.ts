@@ -15,6 +15,8 @@ import {
   effectiveLotLevels, isLotExitPending, isLotMonitorable, lotMonitorRule, lotRevision, planLotSync,
 } from "../domain/lotSync.js";
 import { isFreshQuote } from "../domain/quoteFreshness.js";
+import { entryTrailSettings, type TrailingProtection } from "../services/trailingProtection.js";
+import { getOrderState } from "../services/reconciliationService.js";
 import { apiDirectory } from "../runtimePaths.js";
 import type { StoredCredentials, SymbolStrike } from "../types/domain.js";
 
@@ -79,7 +81,8 @@ const createFlattradeRouter = (
   reconciliationService = null,
   lotLedger = null,
   // Tells the WebSocket monitor to reload SL/target rules and lots right away.
-  notifyRiskChanged = () => {}
+  notifyRiskChanged = () => {},
+  protection: TrailingProtection | null = null,
 ) => {
   const router = express.Router();
   const production = environment === "production";
@@ -111,7 +114,7 @@ const createFlattradeRouter = (
   if (riskStore && serverManagedAccount) {
     router.use("/risk", createRiskRouter({
       store: riskStore, getSession: getStoredSession, internalToken, reconciliationService,
-      notifyChange: notifyRiskChanged,
+      notifyChange: notifyRiskChanged, protection,
     }));
   }
 
@@ -146,6 +149,7 @@ const createFlattradeRouter = (
           if (!Number.isSafeInteger(netQuantity) || netQuantity === 0) continue;
           const positionId = `${position.exch}:${position.prd}:${position.tsym}`;
           openPositionIds.add(positionId);
+          if (protection?.ownsSymbol(position.tsym) || protection?.isBusy(position.tsym)) continue;
           let lotSize = Number(position.ls);
           if (!Number.isSafeInteger(lotSize) || lotSize <= 0) {
             try {
@@ -168,7 +172,8 @@ const createFlattradeRouter = (
         // Only prune after a valid position book, so a broker error cannot close every lot.
         if (positionsRead) {
           for (const lot of lotLedger.list(account)) {
-            if (lot.remainingQuantity > 0 && !isLotExitPending(lot) && !openPositionIds.has(lot.positionId)) {
+            if (lot.remainingQuantity > 0 && !isLotExitPending(lot) && !openPositionIds.has(lot.positionId) &&
+                !protection?.ownsSymbol(lot.symbol) && !protection?.isBusy(lot.symbol)) {
               lotLedger.closeLot(account, lot.lotId);
               monitoredLotsChanged = true;
             }
@@ -185,6 +190,10 @@ const createFlattradeRouter = (
     router.put("/lots/:lotId", (req, res) => {
       try {
         const account = serverManagedAccount ? (process.env.FLATTRADE_CLIENT_ID || "") : (req.query.FLATTRADE_CLIENT_ID || "");
+        if (protection && [req.body?.symbol, lotLedger.get(account, req.params.lotId)?.symbol].some(symbol =>
+          symbol && (protection.ownsSymbol(symbol) || protection.isBusy(symbol) || protection.lotWise(symbol)))) {
+          return res.status(409).json({ message: "Managed lots must be reconciled from Flattrade" });
+        }
         const lot = lotLedger.save(account, { ...req.body, lotId: req.params.lotId });
         notifyRiskChanged();
         res.set("Cache-Control", "no-store").json({ lot });
@@ -196,7 +205,7 @@ const createFlattradeRouter = (
       ? (process.env.FLATTRADE_CLIENT_ID || getStoredSession()?.userid || "")
       : "";
 
-    router.patch("/lots/:lotId/protection", requireTradingEnabled, (req, res) => {
+    router.patch("/lots/:lotId/protection", requireTradingEnabled, async (req, res) => {
       try {
         const account = lotAccount();
         const existing = lotLedger.get(account, req.params.lotId);
@@ -223,11 +232,26 @@ const createFlattradeRouter = (
             return res.status(400).json({ message: `Invalid ${field}` });
           }
         }
+        const row = protection?.stops.get(existing.symbol, existing.lotId);
+        const toggling = "targetTrailing" in (req.body || {});
+        if (toggling && (typeof req.body.targetTrailing !== "boolean" || !protection)) {
+          return res.status(400).json({ message: "Invalid or unavailable broker target trailing" });
+        }
+        if (protection?.stops.get(existing.symbol, null) || protection?.isBusy(existing.symbol)) {
+          return res.status(409).json({ message: "Position protection is active or changing" });
+        }
+        if (toggling || row && Object.keys(patch).some(k => k !== "monitor")) {
+          if (row && ["stopLoss", "target"].some(key => key in patch && patch[key] == null)) {
+            return res.status(409).json({ message: "Disable lot trailing before removing its levels" });
+          }
+          await protection.exclusive(existing.symbol, () => protection.configureLot(existing, { ...patch,
+            targetTrailing: req.body.targetTrailing, trailPoints: req.body.trailPoints }));
+        }
         const lot = lotLedger.updateProtection(account, req.params.lotId, patch);
         notifyRiskChanged();
         res.set("Cache-Control", "no-store").json({ lot });
       } catch (error) {
-        res.status(500).json({ message: "Unable to update lot protection" });
+        res.status(error.status || 502).json({ message: error.status ? error.message : "Unable to confirm lot protection" });
       }
     });
 
@@ -244,7 +268,37 @@ const createFlattradeRouter = (
       if (monitor && lot.monitor !== monitor) {
         return reply(409, { message: `Lot is monitored by the ${lot.monitor}, not the ${monitor}`, lot });
       }
-      const symbolRule = riskStore?.get(lot.symbol);
+      const symbolRule = protection?.lotWise(lot.symbol) ? null : riskStore?.get(lot.symbol);
+      const managedStop = protection?.stops.get(lot.symbol, lot.lotId) ?? protection?.stops.get(lot.symbol, null);
+      if (managedStop) {
+        if (reason !== "Manual exit") return reply(409, { message: "Only the broker can trigger this stop" });
+        const ctx = await protection.load(lot.symbol);
+        const price = await protection.exitPrice(ctx.position);
+        const order = ctx.orders.find(o => o.norenordno === managedStop.orderId);
+        const leaves = managedStop.quantity - Number(order?.fillshares || 0);
+        if (!order || getOrderState(order) !== "active" || managedStop.side !== ctx.opening.side ||
+            leaves > ctx.opening.quantity || (managedStop.lotId && leaves !== lot.remainingQuantity)) {
+          return reply(409, { message: "Stop quantity or side no longer matches the position" });
+        }
+        await protection.stops.exit(managedStop, price, managedStop.lotId ? undefined : lot.remainingQuantity,
+          managedStop.lotId ? undefined : lot.lotId);
+        return reply(202, { lot, brokerOrderId: managedStop.orderId });
+      }
+      if (symbolRule?.mode === "target_trail" && protection) {
+        return reply(409, { message: "Verify broker position protection before submitting another exit" });
+      }
+      if (protection?.lotWise(lot.symbol)) {
+        const ctx = await protection.load(lot.symbol);
+        const exitSide = lot.side === "long" ? "S" : "B";
+        const pending = ctx.orders.filter(o => o.tsym === lot.symbol && o.exch === lot.exchange && o.prd === lot.productType &&
+          o.trantype === exitSide && getOrderState(o) !== "final");
+        const reserved = pending.reduce((sum, o) => sum + Number(o.qty) - Number(o.fillshares || 0), 0);
+        if (ctx.opening.side !== lot.side || !Number.isSafeInteger(reserved) || reserved < 0 ||
+            reserved + lot.remainingQuantity > ctx.opening.quantity ||
+            !ctx.trades.some(t => t.norenordno === lot.entryOrderId && t.tsym === lot.symbol)) {
+          return reply(409, { message: "Lot size or reserved exits no longer match the open position" });
+        }
+      }
       if (symbolRule && ["triggered", "exit_pending", "exit_partially_filled"].includes(symbolRule.status)) {
         return reply(409, { message: "A position-level exit is already in progress for this symbol", lot });
       }
@@ -377,7 +431,15 @@ const createFlattradeRouter = (
     const sendResult = (res, result) => res.status(result.status).json(result.body);
     // Any exit attempt can take the lot out of (or back into) monitoring.
     const performLotExit = async (lotId, reason, ltp = null, options = {}) => {
-      const result = await performLotExitCore(lotId, reason, ltp, options);
+      const symbol = lotLedger.get(lotAccount(), lotId)?.symbol;
+      let result;
+      try {
+        result = protection && symbol
+          ? await protection.exclusive(symbol, () => performLotExitCore(lotId, reason, ltp, options))
+          : await performLotExitCore(lotId, reason, ltp, options);
+      } catch (error) {
+        result = reply(error.status || 502, { message: error.status ? error.message : "Cannot confirm the lot exit" });
+      }
       notifyRiskChanged();
       return result;
     };
@@ -387,8 +449,10 @@ const createFlattradeRouter = (
     router.get("/risk/internal/lots", internal, (req, res) => {
       const parents = new Map<string, any>((riskStore?.list() ?? []).map((rule) => [rule.tsym, rule]));
       const lots = lotLedger.list(lotAccount())
-        .filter((lot) => isLotMonitorable(lot, "server", parents.get(lot.symbol)));
-      res.set("Cache-Control", "no-store").json({ lots: lots.map((lot) => lotMonitorRule(lot, parents.get(lot.symbol))) });
+        .filter(lot => !protection?.stops.get(lot.symbol, lot.lotId) && !protection?.stops.get(lot.symbol, null))
+        .filter(lot => isLotMonitorable(lot, "server", protection?.lotWise(lot.symbol) ? null : parents.get(lot.symbol)));
+      res.set("Cache-Control", "no-store").json({ lots: lots.map(lot => lotMonitorRule(lot,
+        protection?.lotWise(lot.symbol) ? null : parents.get(lot.symbol))) });
     });
     router.post("/risk/internal/lots/trigger", internal, requireTradingEnabled, requireServerManagedTrading,
       async (req, res) => {
@@ -401,7 +465,7 @@ const createFlattradeRouter = (
           return res.status(409).json({ message: "Trigger price is stale" });
         }
         const lot = lotLedger.get(lotAccount(), lotId);
-        if (!lot || lotRevision(lot, riskStore?.get(lot.symbol)) !== rev) return res.set("Cache-Control", "no-store").json({ handled: false });
+        if (!lot || lotRevision(lot, protection?.lotWise(lot.symbol) ? null : riskStore?.get(lot.symbol)) !== rev) return res.set("Cache-Control", "no-store").json({ handled: false });
         const result = await performLotExit(lotId, reason, ltp, { monitor: "server" });
         res.status(result.status === 202 ? 200 : result.status)
           .set("Cache-Control", "no-store").json({ handled: result.status === 202, ...result.body });
@@ -409,14 +473,43 @@ const createFlattradeRouter = (
 
     router.post("/lots/exit", requireTradingEnabled, requireServerManagedTrading, async (req, res) => {
       const { symbol, exchange, productType, lots: requested, ltp } = req.body || {};
-      const count = Number(requested);
-      if (typeof symbol !== "string" || !symbol || !Number.isSafeInteger(count) || count < 1) {
+      if (typeof symbol !== "string" || !symbol) return res.status(400).json({ message: "A trading symbol is required" });
+      let count = Number(requested);
+      const all = req.body?.all === true;
+      const aggregate = symbol && protection?.stops.get(symbol, null);
+      if (aggregate) {
+        try {
+          const submitted = await protection.exclusive(symbol, async () => {
+            const ctx = await protection.load(symbol);
+            const size = Number(ctx.position.ls);
+            const quantity = all ? ctx.opening.quantity : size * count;
+            const order = ctx.orders.find(o => o.norenordno === aggregate.orderId);
+            if (!order || getOrderState(order) !== "active" ||
+                aggregate.quantity - Number(order.fillshares || 0) !== ctx.opening.quantity || !Number.isSafeInteger(size) || size <= 0 ||
+                !Number.isSafeInteger(quantity) || quantity <= 0 || (!all && quantity % size) || quantity > aggregate.quantity ||
+                (exchange && exchange !== aggregate.exchange) || (productType && productType !== aggregate.product)) {
+              throw Object.assign(new Error("Exit quantity or instrument does not match the protected position"), { status: 409 });
+            }
+            await protection.stops.exit(aggregate, await protection.exitPrice(ctx.position), quantity === ctx.opening.quantity ? undefined : quantity);
+            return Math.ceil(quantity / size);
+          });
+          notifyRiskChanged();
+          return res.status(202).json({ requested: submitted, submitted });
+        } catch (error) {
+          return res.status(error.status || 502).json({ message: error.status ? error.message : "Cannot confirm protected exit" });
+        }
+      }
+      if (!all && (!Number.isSafeInteger(count) || count < 1)) {
         return res.status(400).json({ message: "A symbol and a whole number of lots (minimum 1) are required" });
       }
-      const eligible = lotLedger.listBySymbol(lotAccount(), symbol).filter((lot) =>
-        lot.remainingQuantity > 0 && !isLotExitPending(lot) && lot.status !== "EXIT_COMPLETED" &&
-        (!exchange || lot.exchange === exchange) && (!productType || lot.productType === productType));
-      if (count > eligible.length) {
+      const eligible = lotLedger.listBySymbol(lotAccount(), symbol).filter(lot => {
+        const state = protection?.stops.get(symbol, lot.lotId)?.state;
+        return lot.remainingQuantity > 0 && (!isLotExitPending(lot) || state === "working") &&
+          state !== "exiting" && lot.status !== "EXIT_COMPLETED" &&
+          (!exchange || lot.exchange === exchange) && (!productType || lot.productType === productType);
+      });
+      if (all) count = eligible.length;
+      if (!count || count > eligible.length) {
         return res.status(409).json({
           message: `Only ${eligible.length} lot(s) of ${symbol} are available to exit`,
         });
@@ -441,6 +534,10 @@ const createFlattradeRouter = (
         req.body?.reason === "Target" ? "Target" : "Stop-loss", req.body?.ltp, { monitor: "ui" })));
     router.delete("/lots/:lotId", (req, res) => {
       const account = serverManagedAccount ? (process.env.FLATTRADE_CLIENT_ID || "") : (req.query.FLATTRADE_CLIENT_ID || "");
+      const lot = lotLedger.get(account, req.params.lotId);
+      if (lot && (protection?.ownsSymbol(lot.symbol) || protection?.isBusy(lot.symbol))) {
+        return res.status(409).json({ message: "Cannot remove lots while broker protection is active" });
+      }
       const removed = lotLedger.remove(account, req.params.lotId);
       notifyRiskChanged();
       res.set("Cache-Control", "no-store").json({ removed });
@@ -857,6 +954,12 @@ const createFlattradeRouter = (
       return res.status(400).json({ message: "Invalid order payload" });
     }
 
+    let trailSettings;
+    if (req.headers["x-steadfast-target-trail"] !== undefined) {
+      if (!protection) return res.status(503).json({ message: "Broker target trailing is unavailable" });
+      try { trailSettings = entryTrailSettings(req.headers["x-steadfast-target-trail"]); }
+      catch (error) { return res.status(400).json({ message: error.message }); }
+    }
     if (restrictedTrading) {
       if (Object.keys(jData).some((field) => !serverManagedOrderFields.has(field))) {
         return res.status(400).json({ message: "Unsupported server-managed order fields" });
@@ -899,6 +1002,15 @@ const createFlattradeRouter = (
       }
 
       const currentSession = getSession(req);
+      const currentStop = protection?.stops.get(jData.tsym, null);
+      if (!trailSettings && currentStop && jData.trantype === (currentStop.side === "long" ? "B" : "S")) {
+        // Adding to an already protected symbol resizes its order, regardless of new-entry defaults.
+        trailSettings = { resizeOnly: true };
+      }
+      if (protection?.isBusy(jData.tsym) || protection?.stops.list(jData.tsym).some(stop =>
+        jData.trantype === (stop.side === "long" ? "S" : "B"))) {
+        return res.status(409).json({ message: "Use the protected position exit; a second exit order was not sent" });
+      }
       if (!currentSession.usersession || currentSession.usersession !== jKey) {
         return res.status(401).json({ message: "Broker session changed; order was not sent" });
       }
@@ -915,11 +1027,14 @@ const createFlattradeRouter = (
     const brokerOrder = restrictedTrading
       ? { ...jData, tsym: encodeURIComponent(jData.tsym).replace(/%20/g, "+").replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`) }
       : jData;
+    const entryTag = trailSettings ? `ste${randomUUID().replace(/-/g, "").slice(0, 16)}` : null;
+    if (entryTag) brokerOrder.remarks = entryTag;
     const payload = restrictedTrading
       ? `jData=${JSON.stringify(brokerOrder)}&jKey=${jKey}`
       : `jKey=${jKey}&jData=${JSON.stringify(jData)}`;
 
     try {
+      if (entryTag) riskStore.trackEntry(jData.uid, entryTag, jData.tsym, trailSettings);
       const response = await axios.post(
         "https://piconnect.flattrade.in/PiConnectAPI/PlaceOrder",
         payload,
@@ -929,6 +1044,11 @@ const createFlattradeRouter = (
           },
         }
       );
+      if (entryTag && response.data?.stat === "Ok" && typeof response.data.norenordno === "string") {
+        riskStore.bindEntry(jData.uid, entryTag, response.data.norenordno);
+      } else if (entryTag && response.data?.stat === "Not_Ok") {
+        riskStore.forgetEntry(jData.uid, entryTag);
+      }
       if (reconciliationService) void reconciliationService.requestNow("order_submitted");
       res.json(response.data);
     } catch (error) {

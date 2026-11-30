@@ -7,6 +7,7 @@ import { createSessionStore } from "./stores/sessionStore.js";
 import { createRiskStore } from "./stores/riskStore.js";
 import { createLotLedger } from "./stores/lotLedger.js";
 import { createReconciliationService } from "./services/reconciliationService.js";
+import { createTrailingProtection } from "./services/trailingProtection.js";
 import { createPythonBrokerClient } from "./services/pythonBrokerClient.js";
 import { apiDirectory } from "./runtimePaths.js";
 import type { StoredCredentials } from "./types/domain.js";
@@ -30,6 +31,8 @@ const sessionStore = config.serverManagedAccount
 
 const riskStore = config.serverManagedAccount ? createRiskStore(stateDirectory) : null;
 const lotLedger = config.serverManagedAccount ? createLotLedger(stateDirectory) : null;
+const protection = riskStore ? createTrailingProtection({ store: riskStore, lots: lotLedger,
+  getSession: () => sessionStore.get(), account: process.env.FLATTRADE_CLIENT_ID }) : null;
 if (riskStore) {
   riskStore.suspendOnStartup(process.env.FLATTRADE_CLIENT_ID || "");
   console.log("Server-side stop-loss/target: LIVE");
@@ -39,6 +42,7 @@ const reconciliationService = riskStore ? createReconciliationService({
   getSession: () => sessionStore.get(),
   account: process.env.FLATTRADE_CLIENT_ID || "",
   lotLedger,
+  protection,
 }) : null;
 
 function restoreStoredSession() {
@@ -64,6 +68,7 @@ const app = createApp({
   riskStore,
   lotLedger,
   reconciliationService,
+  protection,
   sendToPythonServer,
 });
 
@@ -89,6 +94,7 @@ const shutdown = (signal: string) => {
     await serverClosed;
     if (sessionStore) sessionStore.close();
     if (riskStore) riskStore.close();
+    if (lotLedger) lotLedger.close();
     console.log("API shutdown completed");
   })().catch((error) => {
     console.error("API shutdown failed", { code: error.code, name: error.name });

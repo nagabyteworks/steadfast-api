@@ -13,6 +13,7 @@ import { createLotLedger } from "./stores/lotLedger.js";
 import { createReconciliationService } from "./services/reconciliationService.js";
 import { createRiskChangeNotifier } from "./services/riskChangeNotifier.js";
 import type { StoredCredentials } from "./types/domain.js";
+import type { TrailingProtection } from "./services/trailingProtection.js";
 
 interface AppOptions {
   storedCredentials: StoredCredentials;
@@ -20,6 +21,7 @@ interface AppOptions {
   riskStore: ReturnType<typeof createRiskStore> | null;
   lotLedger: ReturnType<typeof createLotLedger> | null;
   reconciliationService: ReturnType<typeof createReconciliationService> | null;
+  protection?: TrailingProtection | null;
   sendToPythonServer: (message: Record<string, unknown>) => Promise<unknown>;
 }
 
@@ -29,6 +31,7 @@ function createApp({
   riskStore,
   lotLedger,
   reconciliationService,
+  protection = null,
   sendToPythonServer,
 }: AppOptions) {
   const app = express();
@@ -56,7 +59,7 @@ function createApp({
     if (config.serverManagedAccount || brokerSelection.current === "flattrade") {
       await sendToPythonServer({ action: "set_broker", broker: "flattrade", restart: true });
     }
-  }, undefined, sessionStore, config.environment, config.serverManagedAccount, riskStore, reconciliationService, lotLedger, notifyRiskChanged));
+  }, undefined, sessionStore, config.environment, config.serverManagedAccount, riskStore, reconciliationService, lotLedger, notifyRiskChanged, protection));
   if (config.serverManagedAccount) {
     app.use("/shoonya", (req, res) => {
       res.status(503).json({ message: "Shoonya is unavailable in server-managed mode" });

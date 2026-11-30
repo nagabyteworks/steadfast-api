@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import axios, { type AxiosRequestConfig, type AxiosResponse } from "axios";
 import { reconstructOpeningFill } from "../domain/positionLifecycle.js";
 import type { ReconciliationPositionMetrics } from "../types/domain.js";
+import type { TrailingProtection } from "./trailingProtection.js";
 
 const BROKER = "https://piconnect.flattrade.in/PiConnectAPI";
 const FORM = { "Content-Type": "application/x-www-form-urlencoded" };
@@ -78,7 +79,7 @@ function parseInteger(value, name, { signed = false, allowMissing = false } = {}
 
 function getOrderState(order) {
   const rawStatus = order.status ?? order.ordstatus ?? order.stat;
-  const status = typeof rawStatus === "string" ? rawStatus.trim().toUpperCase() : "";
+  const status = typeof rawStatus === "string" ? rawStatus.trim().toUpperCase().replace(/\s+/g, "_") : "";
   if (ACTIVE_ORDER_STATES.has(status)) return "active";
   if (FINAL_ORDER_STATES.has(status)) return "final";
   return "unknown";
@@ -204,6 +205,7 @@ function createReconciliationService({
   getSession,
   account,
   lotLedger = null,
+  protection = null as TrailingProtection | null,
   request = defaultBrokerRequest,
   now = Date.now,
   setIntervalFn = setInterval,
@@ -271,10 +273,41 @@ function createReconciliationService({
     order.tsym === tsym && order.exch === exch && order.prd === prd &&
     getOrderState(order) !== "final");
 
-  const reconcileSnapshot = ({ positions, orders, trades }) => {
+  const reconcileSnapshot = async ({ positions, orders, trades, snapshotStartedAt }) => {
     const fills = aggregateFills(trades);
     const orderMismatch = checkOrderBooks(orders, fills);
-    status.brokerStateUpdates = store.recordBrokerOrders(account || "", summarizeOrders(orders, fills));
+    const summaries = summarizeOrders(orders, fills);
+    status.brokerStateUpdates = store.recordBrokerOrders(account || "", summaries);
+    const ownedIds = new Set<string>();
+    const trackedEntries = new Set<string>();
+    const protectionErrors = new Map<string, string>();
+    if (protection) {
+      protection.invalidateSnapshots();
+      for (const row of protection.stops.list()) {
+        ownedIds.add(row.orderId);
+        if (row.partial?.orderId) ownedIds.add(row.partial.orderId);
+      }
+      if (!orderMismatch) {
+        await protection.observe(summaries.map((s, i) => ({ ...s, remarks: orders[i].remarks,
+          priceType: orders[i].prctyp, triggerPrice: orders[i].trgprc, price: orders[i].prc })), snapshotStartedAt, positions, trades);
+        for (const entry of store.trailingEntries(account)) {
+          trackedEntries.add(entry.orderId);
+          if (protection.isBusy(entry.symbol)) continue;
+          try {
+            const matching = positions.filter(p => p.tsym === entry.symbol && Number(p.netqty) !== 0);
+            if (matching.length > 1) throw new Error("Ambiguous position for target trailing");
+            await protection.exclusive(entry.symbol, () => protection.onEntry(entry, matching[0], trades, orders));
+          } catch (error) {
+            protectionErrors.set(entry.symbol, `Broker trailing protection not confirmed: ${error.status ? error.message : "verify order and fill history"}`);
+            if (error.status === 502 || error.status === 400) store.forgetEntry(account, entry.orderId);
+          }
+        }
+      }
+      for (const row of protection.stops.list()) {
+        ownedIds.add(row.orderId);
+        if (row.partial?.orderId) ownedIds.add(row.partial.orderId);
+      }
+    }
     if (lotLedger) {
       for (const lot of lotLedger.list(account || "")) {
         if (!lot.brokerOrderId && lot.executionIntentId &&
@@ -283,7 +316,7 @@ function createReconciliationService({
           const matches = orders.filter((item) =>
             item.tsym === lot.symbol && item.exch === lot.exchange &&
             item.prd === lot.productType && item.trantype === exitSide &&
-            getOrderState(item) !== "final" &&
+            getOrderState(item) !== "final" && !ownedIds.has(item.norenordno) &&
             parseInteger(item.qty, "lot exit quantity", { allowMissing: true }) === lot.reservedQuantity);
           if (matches.length === 1) {
             lotLedger.recordBrokerExit(account || "", lot.lotId, lot.executionIntentId,
@@ -335,6 +368,12 @@ function createReconciliationService({
 
     for (const [tsym, matching] of openBySymbol) {
       const rule = rulesBySymbol.get(tsym);
+      if (protectionErrors.has(tsym)) {
+        discrepancies++;
+        unresolved++;
+        setActionRequired(tsym, rule, protectionErrors.get(tsym));
+        continue;
+      }
       if (matching.length !== 1) {
         discrepancies++;
         unresolved++;
@@ -368,6 +407,22 @@ function createReconciliationService({
         averageEntryPrice: currentAverageEntry(position, trades, opening),
       };
 
+      const managed = protection?.stops.list(tsym) ?? [];
+      if (!orderMismatch && (managed.length || protection?.lotWise(tsym)) && !protection.isBusy(tsym)) {
+        try {
+          protection.verifySnapshot(position, trades, orders);
+        } catch (error) {
+          discrepancies++;
+          unresolved++;
+          positionStatuses[tsym] = "ACTION REQUIRED";
+          console.error("Broker protection snapshot not verified", { symbol: tsym, reason: error.message });
+          continue;
+        }
+      }
+      if (!rule && protection?.lotWise(tsym) && !orderMismatch) {
+        positionStatuses[tsym] = managed.some(row => row.state === "uncertain") ? "ACTION REQUIRED" : "OPEN – LOT-WISE";
+        continue;
+      }
       if (!rule) {
         discrepancies++;
         unresolved++;
@@ -383,7 +438,25 @@ function createReconciliationService({
         continue;
       }
 
-      const pendingOrders = activeOrdersFor(orders, tsym, position.exch, position.prd);
+      const pendingOrders = activeOrdersFor(orders, tsym, position.exch, position.prd).filter(order =>
+        !ownedIds.has(order.norenordno) && !trackedEntries.has(order.norenordno) && !(protection?.lotWise(tsym) &&
+          lotLedger?.listBySymbol(account, tsym).some(l => l.brokerOrderId === order.norenordno)));
+      if (managed.some(row => row.state === "uncertain" || row.partial?.stage === "blocked" ||
+          row.side !== opening.side || !orders.some(o => o.norenordno === row.orderId) ||
+          row.lifecycle !== JSON.stringify([account, position.exch, position.prd, position.token, opening.openingOrderId, opening.openingFillId]))) {
+        positionStatuses[tsym] = "ACTION REQUIRED";
+        unresolved++;
+        continue;
+      }
+      const missingStop = protection && rule.mode === "target_trail" && !managed.length && !protection.lotWise(tsym);
+      const armedStatus = missingStop ? "ACTION REQUIRED" :
+        managed.some(row => ["working", "exiting", "splitting"].includes(row.state)) ? "EXITING" :
+          managed.some(row => row.state !== "armed") ? "OPEN – RECOVERING" : "OPEN – PROTECTED";
+      if (missingStop && rule.status === "armed" && !pendingOrders.length) {
+        positionStatuses[tsym] = "ACTION REQUIRED";
+        unresolved++;
+        continue;
+      }
       const orderId = exitOrderId(store, account, rule);
       const exitOrder = orderId ? orders.find((order) => order.norenordno === orderId) : null;
       if (pendingOrders.some((order) => getOrderState(order) === "unknown")) {
@@ -450,7 +523,8 @@ function createReconciliationService({
         }
         if (store.restoreReconciledRule(account || "", tsym, rule.rev, position, opening)) {
           repaired++;
-          positionStatuses[tsym] = "OPEN – PROTECTED";
+          positionStatuses[tsym] = armedStatus;
+          if (missingStop) unresolved++;
           continue;
         }
         discrepancies++;
@@ -468,12 +542,12 @@ function createReconciliationService({
         if (getOrderState(exitOrder) === "final" &&
             store.restoreReconciledRule(account || "", tsym, rule.rev, position, opening)) {
           repaired++;
-          positionStatuses[tsym] = "OPEN – PROTECTED";
+          positionStatuses[tsym] = armedStatus;
           continue;
         }
       }
       if (rule.status === "armed") {
-        positionStatuses[tsym] = "OPEN – PROTECTED";
+        positionStatuses[tsym] = armedStatus;
       } else if (rule.status === "exit_pending") {
         positionStatuses[tsym] = "EXITING";
       } else if (rule.status === "exit_partially_filled") {
@@ -487,6 +561,11 @@ function createReconciliationService({
 
     for (const rule of rules) {
       if (openBySymbol.has(rule.tsym)) continue;
+      if (protection?.ownsSymbol(rule.tsym)) {
+        positionStatuses[rule.tsym] = "ACTION REQUIRED";
+        unresolved++;
+        continue;
+      }
       const relatedOrders = orders.filter((order) => order.tsym === rule.tsym &&
         getOrderState(order) !== "final");
       if (relatedOrders.length) {
@@ -614,7 +693,7 @@ function createReconciliationService({
       const orders = mergeOrderBooks(responses.filter((item) => item.endpoint === "OrderBook"));
       const trades = responses.find((item) => item.endpoint === "TradeBook").data;
       stage = "reconcile_snapshot";
-      const result = reconcileSnapshot({ positions, orders, trades });
+      const result = await reconcileSnapshot({ positions, orders, trades, snapshotStartedAt: startedAt });
       consecutiveFailures = 0;
       retryAt = 0;
       status.currentStatus = result.unresolved || result.discrepancies ? "unresolved" : "success";

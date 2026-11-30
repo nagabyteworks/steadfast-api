@@ -582,3 +582,51 @@ test("default reconciliation rejects a changing position or concurrent rule edit
   assert.equal((await dispatch(router, "POST", "/rules/OTHER/default", config)).status, 409);
   assert.equal(store.get("OTHER").status, "reconciliation_required");
 });
+
+test("a stale monitor price is rejected and every rule change notifies the WebSocket monitor", async (t) => {
+  let notifications = 0;
+  const { router, store } = setup(t, { tradingDay: () => "2026-11-26", notifyChange: () => { notifications++; } });
+  seed(store);
+  const originalPost = axios.post;
+  t.after(() => { axios.post = originalPost; });
+  let brokerCalls = 0;
+  axios.post = async () => { brokerCalls++; throw new Error("unexpected broker request"); };
+
+  const stale = await dispatch(router, "POST", "/internal/trigger",
+    { tsym: "NIFTYCE", reason: "Stop-loss", ltp: 140, rev: store.get("NIFTYCE").rev, quoteAt: Date.now() - 60_000 }, internal);
+  assert.equal(stale.status, 409);
+  assert.equal(brokerCalls, 0);
+  assert.equal(store.get("NIFTYCE").status, "armed");
+
+  assert.equal((await dispatch(router, "PATCH", "/rules/NIFTYCE", { slPrice: 100 })).status, 200);
+  assert.equal(notifications, 1);
+  await dispatch(router, "DELETE", "/rules/NIFTYCE");
+  assert.equal(notifications, 2);
+});
+
+test("target trailing progress carries over when the monitor is switched in either direction", async (t) => {
+  const { router, store } = setup(t);
+  seed(store, { mode: "target_trail", slPrice: 140, slPoints: 10, targetPrice: 170, trailPoints: 5 });
+  const levels = (body) => [body.slPrice, body.targetPrice, body.mode];
+  const serverRules = async () => (await dispatch(router, "GET", "/internal/rules", {}, internal)).body.rules;
+
+  // The server monitor advances the trail and pushes its progress.
+  const advanced = await dispatch(router, "POST", "/internal/progress",
+    { tsym: "NIFTYCE", rev: store.get("NIFTYCE").rev, slPrice: 170, targetPrice: 175 }, internal);
+  assert.equal(advanced.body.applied, true);
+
+  // Switching to the browser keeps the advanced levels instead of reverting to the stored ones.
+  const toUi = await dispatch(router, "PATCH", "/rules/NIFTYCE", { monitor: "ui" });
+  assert.deepEqual(levels(toUi.body), [170, 175, "target_trail"]);
+  assert.deepEqual(await serverRules(), []);
+
+  // The browser advances it further with the revision it holds.
+  const uiAdvance = await dispatch(router, "PATCH", "/rules/NIFTYCE",
+    { slPrice: 175, targetPrice: 180, rev: toUi.body.rev });
+  assert.equal(uiAdvance.status, 200);
+
+  // Switching back hands the browser's progress to the server monitor.
+  await dispatch(router, "PATCH", "/rules/NIFTYCE", { monitor: "server" });
+  const [handedBack] = await serverRules();
+  assert.deepEqual(levels(handedBack), [175, 180, "target_trail"]);
+});

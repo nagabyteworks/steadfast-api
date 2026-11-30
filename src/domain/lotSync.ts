@@ -28,8 +28,10 @@ export const planLotSync = ({ position, trades, lotSize, existingLots }) => {
   const open = Math.abs(net);
   const existingById = new Map<string, any>(existingLots.map((lot) => [lot.lotId, lot]));
   const legacyPrefix = `${tsym}:legacy:L`;
+  // Lets the server-side price monitor subscribe to the lot's instrument.
+  const instrument = position.token ? `${position.exch}|${position.token}` : null;
   const base = {
-    positionId, symbol: tsym, exchange: position.exch, productType: position.prd, side,
+    positionId, symbol: tsym, exchange: position.exch, productType: position.prd, side, instrument,
   };
 
   const entrySide = net > 0 ? "B" : "S";
@@ -50,7 +52,7 @@ export const planLotSync = ({ position, trades, lotSize, existingLots }) => {
 
   const planned: any[] = [];
   for (const lot of existingLots) {
-    if (lot.lotId.startsWith(legacyPrefix)) planned.push({ ...lot, legacy: true });
+    if (lot.lotId.startsWith(legacyPrefix)) planned.push({ ...lot, legacy: true, instrument: instrument || lot.instrument });
   }
   for (const entry of orderedEntries) {
     splitQuantity(entry.quantity, lotSize).forEach((quantity, index) => {
@@ -60,7 +62,8 @@ export const planLotSync = ({ position, trades, lotSize, existingLots }) => {
         ? Math.min(quantity, existing.remainingQuantity + Math.max(0, quantity - existing.quantity))
         : quantity;
       planned.push({
-        ...(existing || {}), ...base, lotId, quantity, remainingQuantity,
+        ...(existing || {}), ...base, instrument: instrument || existing?.instrument || null,
+        lotId, quantity, remainingQuantity,
         entryOrderId: entry.orderId, entryAveragePrice: entry.value / entry.quantity,
         status: existing?.status || "OPEN", legacy: false,
         entryTimestamp: existing?.entryTimestamp || entry.time,
@@ -98,4 +101,36 @@ export const planLotSync = ({ position, trades, lotSize, existingLots }) => {
     .filter((lot) => !plannedIds.has(lot.lotId) && lot.remainingQuantity > 0 && !isLotExitPending(lot))
     .map((lot) => lot.lotId);
   return { lots: planned, staleIds };
+};
+
+// The position-level (parent) rule has priority: while it is armed and sets a stop-loss, lots' stop-losses
+// are ignored, and likewise for targets. Levels the parent leaves unset stay active on the lots.
+export const effectiveLotLevels = (lot, symbolRule) => {
+  const parentArmed = symbolRule?.status === "armed";
+  return {
+    stopLoss: parentArmed && symbolRule.slPrice != null ? null : lot.stopLoss,
+    target: parentArmed && symbolRule.targetPrice != null ? null : lot.target,
+  };
+};
+
+// Revision the price monitor compares to notice that a lot was edited, resized, reversed or overridden.
+export const lotRevision = (lot, symbolRule = null) => {
+  const { stopLoss, target } = effectiveLotLevels(lot, symbolRule);
+  return `${stopLoss ?? ""}|${target ?? ""}|${lot.side}|${lot.remainingQuantity}`;
+};
+
+export const isLotMonitorable = (lot, monitor, symbolRule = null) => {
+  const { stopLoss, target } = effectiveLotLevels(lot, symbolRule);
+  return lot.monitor === monitor && lot.protectionEnabled && lot.status === "OPEN" &&
+    lot.remainingQuantity > 0 && Boolean(lot.instrument) && (stopLoss != null || target != null);
+};
+
+// Shapes a lot like a symbol rule so the WebSocket monitor can evaluate both the same way.
+export const lotMonitorRule = (lot, symbolRule = null) => {
+  const { stopLoss, target } = effectiveLotLevels(lot, symbolRule);
+  return {
+    tsym: lot.lotId, symbol: lot.symbol, instrument: lot.instrument, side: lot.side,
+    entry: lot.entryAveragePrice, mode: "static", slPrice: stopLoss, slPoints: null,
+    targetPrice: target, trailPoints: null, rev: lotRevision(lot, symbolRule), monitor: lot.monitor,
+  };
 };

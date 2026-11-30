@@ -4,6 +4,7 @@ import { requireInternalToken } from "../middleware/requireInternalToken.js";
 import { validateRule } from "../stores/riskStore.js";
 import { reconstructOpeningFill } from "../domain/positionLifecycle.js";
 import { asBook, getOrderState } from "../services/reconciliationService.js";
+import { isFreshQuote } from "../domain/quoteFreshness.js";
 
 const BROKER = "https://piconnect.flattrade.in/PiConnectAPI";
 const FORM = { "Content-Type": "application/x-www-form-urlencoded" };
@@ -99,6 +100,7 @@ async function submitExit(session, position, ltp) {
 }
 
 const createRiskRouter = ({ store, getSession, internalToken, reconciliationService = null,
+  notifyChange = () => {},
   tradingEnabled = () => process.env.TRADING_ENABLED === "true",
   tradingDay = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date()) }) => {
   const router = express.Router();
@@ -179,9 +181,11 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
         slPoints: stopPoints, targetPrice: targetPoints === null ? null : round(opening.openingPrice + sign * targetPoints),
         trailPoints: targetTrailing ? trailPoints : null, monitor,
       });
-      noStore(res).json(manual
+      const saved = manual
         ? store.saveManual(session.userid, position.prd, opening, rule, expectedRev, kind)
-        : store.saveDefault(session.userid, position.prd, opening, rule, expectedRev));
+        : store.saveDefault(session.userid, position.prd, opening, rule, expectedRev);
+      notifyChange();
+      noStore(res).json(saved);
     } catch (error) {
       console.error("Default protection reconciliation failed", { tsym: req.params.tsym, code: error.code });
       if (error.code === "RECONCILIATION_REQUIRED") {
@@ -219,6 +223,7 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
       const rule = validateRule(req.params.tsym, merged);
       const rev = store.save(rule);
       console.log(`Risk rule saved: ${rule.tsym} monitor=${rule.monitor} mode=${rule.mode} sl=${rule.slPrice} target=${rule.targetPrice} trail=${rule.trailPoints} rev=${rev}`);
+      notifyChange();
       noStore(res).json({ ...rule, status: "armed", rev });
     } catch (error) {
       res.status(error.status || 500).json({ message: error.status ? error.message : "Unable to update the rule" });
@@ -235,6 +240,7 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
       store.clearReconciliationForSymbol("", req.params.tsym);
     }
     console.log(`Risk rule removed: ${req.params.tsym} (existed=${removed})`);
+    notifyChange();
     noStore(res).json({ removed: true });
   });
 
@@ -259,7 +265,11 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
   });
 
   const trigger = (monitor) => async (req, res) => {
-    const { tsym, reason, ltp, rev } = req.body || {};
+    const { tsym, reason, ltp, rev, quoteAt } = req.body || {};
+    // Monitors send when they saw the price; reject a replayed or delayed one.
+    if (quoteAt !== undefined && !isFreshQuote(quoteAt)) {
+      return res.status(409).json({ message: "Trigger price is stale" });
+    }
     if (typeof tsym !== "string" || !["Stop-loss", "Target"].includes(reason) ||
         typeof ltp !== "number" || !Number.isFinite(ltp) || ltp <= 0 ||
         !Number.isSafeInteger(rev)) {

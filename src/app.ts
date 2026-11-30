@@ -11,6 +11,7 @@ import { createSessionStore } from "./stores/sessionStore.js";
 import { createRiskStore } from "./stores/riskStore.js";
 import { createLotLedger } from "./stores/lotLedger.js";
 import { createReconciliationService } from "./services/reconciliationService.js";
+import { createRiskChangeNotifier } from "./services/riskChangeNotifier.js";
 import type { StoredCredentials } from "./types/domain.js";
 
 interface AppOptions {
@@ -32,6 +33,7 @@ function createApp({
 }: AppOptions) {
   const app = express();
   const brokerSelection = { current: "" };
+  const notifyRiskChanged = createRiskChangeNotifier(sendToPythonServer);
 
   if (!config.internalToken) {
     console.warn("WebSocket credential access is unprotected in development; keep the API private.");
@@ -54,7 +56,7 @@ function createApp({
     if (config.serverManagedAccount || brokerSelection.current === "flattrade") {
       await sendToPythonServer({ action: "set_broker", broker: "flattrade", restart: true });
     }
-  }, undefined, sessionStore, config.environment, config.serverManagedAccount, riskStore, reconciliationService, lotLedger));
+  }, undefined, sessionStore, config.environment, config.serverManagedAccount, riskStore, reconciliationService, lotLedger, notifyRiskChanged));
   if (config.serverManagedAccount) {
     app.use("/shoonya", (req, res) => {
       res.status(503).json({ message: "Shoonya is unavailable in server-managed mode" });

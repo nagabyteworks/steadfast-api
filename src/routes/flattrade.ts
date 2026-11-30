@@ -11,7 +11,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { requireTradingEnabled } from "../middleware/requireTradingEnabled.js";
 import { requireInternalToken } from "../middleware/requireInternalToken.js";
 import { createRiskRouter } from "./risk.js";
-import { isLotExitPending, planLotSync } from "../domain/lotSync.js";
+import {
+  effectiveLotLevels, isLotExitPending, isLotMonitorable, lotMonitorRule, lotRevision, planLotSync,
+} from "../domain/lotSync.js";
+import { isFreshQuote } from "../domain/quoteFreshness.js";
 import { apiDirectory } from "../runtimePaths.js";
 import type { StoredCredentials, SymbolStrike } from "../types/domain.js";
 
@@ -74,7 +77,9 @@ const createFlattradeRouter = (
   ),
   riskStore = null,
   reconciliationService = null,
-  lotLedger = null
+  lotLedger = null,
+  // Tells the WebSocket monitor to reload SL/target rules and lots right away.
+  notifyRiskChanged = () => {}
 ) => {
   const router = express.Router();
   const production = environment === "production";
@@ -106,6 +111,7 @@ const createFlattradeRouter = (
   if (riskStore && serverManagedAccount) {
     router.use("/risk", createRiskRouter({
       store: riskStore, getSession: getStoredSession, internalToken, reconciliationService,
+      notifyChange: notifyRiskChanged,
     }));
   }
 
@@ -134,6 +140,7 @@ const createFlattradeRouter = (
         const positions = positionsRead ? positionResponse.data : [];
         const trades = Array.isArray(tradeResponse.data) ? tradeResponse.data : [];
         const openPositionIds = new Set();
+        let monitoredLotsChanged = false;
         for (const position of positions) {
           const netQuantity = Number(position.netqty);
           if (!Number.isSafeInteger(netQuantity) || netQuantity === 0) continue;
@@ -152,7 +159,10 @@ const createFlattradeRouter = (
             existingLots: lotLedger.listBySymbol(account, position.tsym)
               .filter((lot) => lot.positionId === positionId),
           });
-          for (const lotId of plan.staleIds) lotLedger.remove(account, lotId);
+          for (const lotId of plan.staleIds) {
+            lotLedger.remove(account, lotId);
+            monitoredLotsChanged = true;
+          }
           for (const lot of plan.lots) lotLedger.save(account, lot);
         }
         // Only prune after a valid position book, so a broker error cannot close every lot.
@@ -160,10 +170,12 @@ const createFlattradeRouter = (
           for (const lot of lotLedger.list(account)) {
             if (lot.remainingQuantity > 0 && !isLotExitPending(lot) && !openPositionIds.has(lot.positionId)) {
               lotLedger.closeLot(account, lot.lotId);
+              monitoredLotsChanged = true;
             }
           }
         }
         const synced = lotLedger.list(account).filter((lot) => openPositionIds.has(lot.positionId));
+        if (monitoredLotsChanged) notifyRiskChanged();
         res.set("Cache-Control", "no-store").json({ lots: synced });
       } catch (error) {
         console.error("Lot synchronization failed", { code: error.code });
@@ -174,6 +186,7 @@ const createFlattradeRouter = (
       try {
         const account = serverManagedAccount ? (process.env.FLATTRADE_CLIENT_ID || "") : (req.query.FLATTRADE_CLIENT_ID || "");
         const lot = lotLedger.save(account, { ...req.body, lotId: req.params.lotId });
+        notifyRiskChanged();
         res.set("Cache-Control", "no-store").json({ lot });
       } catch (error) {
         res.status(error.status || 400).json({ message: error.message });
@@ -190,11 +203,14 @@ const createFlattradeRouter = (
         if (!existing || existing.remainingQuantity <= 0) {
           return res.status(404).json({ message: "Active lot not found" });
         }
-        const patch = {};
+        const patch: Record<string, any> = {};
         for (const field of ["stopLoss", "target", "trailingStopLoss", "protectionEnabled",
           "highestFavourablePrice", "trailingActivationThreshold", "trailingDistance",
-          "trailingStep", "trailingActive"]) {
+          "trailingStep", "trailingActive", "monitor"]) {
           if (field in (req.body || {})) patch[field] = req.body[field];
+        }
+        if ("monitor" in patch && !["server", "ui"].includes(patch.monitor)) {
+          return res.status(400).json({ message: "Invalid lot monitor" });
         }
         if ("protectionEnabled" in patch &&
             typeof patch.protectionEnabled !== "boolean") {
@@ -208,6 +224,7 @@ const createFlattradeRouter = (
           }
         }
         const lot = lotLedger.updateProtection(account, req.params.lotId, patch);
+        notifyRiskChanged();
         res.set("Cache-Control", "no-store").json({ lot });
       } catch (error) {
         res.status(500).json({ message: "Unable to update lot protection" });
@@ -215,7 +232,7 @@ const createFlattradeRouter = (
     });
 
     const reply = (status, body) => ({ status, body });
-    const performLotExit = async (lotId, reason, ltp = null) => {
+    const performLotExitCore = async (lotId, reason, ltp = null, { monitor = null } = {}) => {
       const account = lotAccount();
       const lot = lotLedger.get(account, lotId);
       const sign = lot?.side === "long" ? 1 : -1;
@@ -223,6 +240,19 @@ const createFlattradeRouter = (
       if (lot.remainingQuantity <= 0) return reply(409, { message: "Lot is already closed", lot });
       if (!lot.protectionEnabled && reason !== "Manual exit") {
         return reply(409, { message: "Lot protection is disabled", lot });
+      }
+      if (monitor && lot.monitor !== monitor) {
+        return reply(409, { message: `Lot is monitored by the ${lot.monitor}, not the ${monitor}`, lot });
+      }
+      const symbolRule = riskStore?.get(lot.symbol);
+      if (symbolRule && ["triggered", "exit_pending", "exit_partially_filled"].includes(symbolRule.status)) {
+        return reply(409, { message: "A position-level exit is already in progress for this symbol", lot });
+      }
+      if (reason !== "Manual exit") {
+        const levels = effectiveLotLevels(lot, symbolRule);
+        if ((reason === "Stop-loss" ? levels.stopLoss : levels.target) == null) {
+          return reply(409, { message: `The position-level ${reason.toLowerCase()} overrides this lot's`, lot });
+        }
       }
       if (ltp != null && reason !== "Manual exit") {
         const price = Number(ltp);
@@ -345,6 +375,38 @@ const createFlattradeRouter = (
     };
 
     const sendResult = (res, result) => res.status(result.status).json(result.body);
+    // Any exit attempt can take the lot out of (or back into) monitoring.
+    const performLotExit = async (lotId, reason, ltp = null, options = {}) => {
+      const result = await performLotExitCore(lotId, reason, ltp, options);
+      notifyRiskChanged();
+      return result;
+    };
+
+    // Internal endpoints for the WebSocket service, which monitors server-selected lots.
+    const internal = requireInternalToken(internalToken);
+    router.get("/risk/internal/lots", internal, (req, res) => {
+      const parents = new Map<string, any>((riskStore?.list() ?? []).map((rule) => [rule.tsym, rule]));
+      const lots = lotLedger.list(lotAccount())
+        .filter((lot) => isLotMonitorable(lot, "server", parents.get(lot.symbol)));
+      res.set("Cache-Control", "no-store").json({ lots: lots.map((lot) => lotMonitorRule(lot, parents.get(lot.symbol))) });
+    });
+    router.post("/risk/internal/lots/trigger", internal, requireTradingEnabled, requireServerManagedTrading,
+      async (req, res) => {
+        const { lotId, reason, ltp, quoteAt, rev } = req.body || {};
+        if (typeof lotId !== "string" || !["Stop-loss", "Target"].includes(reason) ||
+            typeof ltp !== "number" || !Number.isFinite(ltp) || ltp <= 0) {
+          return res.status(400).json({ message: "Invalid lot trigger" });
+        }
+        if (!isFreshQuote(quoteAt)) {
+          return res.status(409).json({ message: "Trigger price is stale" });
+        }
+        const lot = lotLedger.get(lotAccount(), lotId);
+        if (!lot || lotRevision(lot, riskStore?.get(lot.symbol)) !== rev) return res.set("Cache-Control", "no-store").json({ handled: false });
+        const result = await performLotExit(lotId, reason, ltp, { monitor: "server" });
+        res.status(result.status === 202 ? 200 : result.status)
+          .set("Cache-Control", "no-store").json({ handled: result.status === 202, ...result.body });
+      });
+
     router.post("/lots/exit", requireTradingEnabled, requireServerManagedTrading, async (req, res) => {
       const { symbol, exchange, productType, lots: requested, ltp } = req.body || {};
       const count = Number(requested);
@@ -376,10 +438,12 @@ const createFlattradeRouter = (
       async (req, res) => sendResult(res, await performLotExit(req.params.lotId, "Manual exit", req.body?.ltp)));
     router.post("/lots/:lotId/trigger", requireTradingEnabled, requireServerManagedTrading,
       async (req, res) => sendResult(res, await performLotExit(req.params.lotId,
-        req.body?.reason === "Target" ? "Target" : "Stop-loss", req.body?.ltp)));
+        req.body?.reason === "Target" ? "Target" : "Stop-loss", req.body?.ltp, { monitor: "ui" })));
     router.delete("/lots/:lotId", (req, res) => {
       const account = serverManagedAccount ? (process.env.FLATTRADE_CLIENT_ID || "") : (req.query.FLATTRADE_CLIENT_ID || "");
-      res.set("Cache-Control", "no-store").json({ removed: lotLedger.remove(account, req.params.lotId) });
+      const removed = lotLedger.remove(account, req.params.lotId);
+      notifyRiskChanged();
+      res.set("Cache-Control", "no-store").json({ removed });
     });
   }
 

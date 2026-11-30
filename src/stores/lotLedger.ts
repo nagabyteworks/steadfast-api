@@ -8,7 +8,7 @@ const LOT_COLUMNS = `lot_id, position_id, account, symbol, exchange, product_typ
   status, legacy, entry_timestamp, exit_timestamp, protection_enabled, highest_favourable_price,
   trailing_activation_threshold, trailing_distance, trailing_step, trailing_active,
   execution_intent_id, reserved_quantity, broker_order_id, execution_message,
-  protection_state, created_at, updated_at`;
+  protection_state, instrument, monitor, created_at, updated_at`;
 
 function createLotLedger(directory) {
   if (!directory || !path.isAbsolute(directory)) {
@@ -52,6 +52,8 @@ function createLotLedger(directory) {
     broker_order_id TEXT,
     execution_message TEXT,
     protection_state TEXT NOT NULL DEFAULT 'OPEN',
+    instrument TEXT,
+    monitor TEXT NOT NULL DEFAULT 'server',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   )`);
@@ -67,6 +69,8 @@ function createLotLedger(directory) {
     broker_order_id: "ALTER TABLE lot_position ADD COLUMN broker_order_id TEXT",
     execution_message: "ALTER TABLE lot_position ADD COLUMN execution_message TEXT",
     protection_state: "ALTER TABLE lot_position ADD COLUMN protection_state TEXT NOT NULL DEFAULT 'OPEN'",
+    instrument: "ALTER TABLE lot_position ADD COLUMN instrument TEXT",
+    monitor: "ALTER TABLE lot_position ADD COLUMN monitor TEXT NOT NULL DEFAULT 'server'",
   };
   const columns = new Set(db.prepare("PRAGMA table_info(lot_position)").all().map((column) => column.name));
   for (const [name, sql] of Object.entries(migrations)) {
@@ -84,8 +88,8 @@ function createLotLedger(directory) {
     protection_enabled, highest_favourable_price, trailing_activation_threshold,
     trailing_distance, trailing_step, trailing_active, execution_intent_id,
     reserved_quantity, broker_order_id, execution_message, protection_state,
-    created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    instrument, monitor, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(lot_id) DO UPDATE SET position_id=excluded.position_id,
     quantity=excluded.quantity, remaining_quantity=excluded.remaining_quantity,
     entry_order_id=excluded.entry_order_id, entry_average_price=excluded.entry_average_price,
@@ -106,6 +110,8 @@ function createLotLedger(directory) {
     broker_order_id=excluded.broker_order_id,
     execution_message=excluded.execution_message,
     protection_state=excluded.protection_state,
+    instrument=excluded.instrument,
+    monitor=excluded.monitor,
     updated_at=excluded.updated_at`);
 
   const toLot = (row) => ({
@@ -142,6 +148,8 @@ function createLotLedger(directory) {
     brokerOrderId: row.broker_order_id,
     executionMessage: row.execution_message,
     protectionState: row.protection_state,
+    instrument: row.instrument,
+    monitor: row.monitor,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
@@ -193,6 +201,8 @@ function createLotLedger(directory) {
         lot.brokerOrderId || null,
         lot.executionMessage || null,
         lot.protectionState || "OPEN",
+        lot.instrument || null,
+        lot.monitor === "ui" ? "ui" : "server",
         lot.createdAt || now, now,
       );
       return this.listBySymbol(account, lot.symbol).find((item) => item.lotId === lot.lotId);
@@ -213,9 +223,11 @@ function createLotLedger(directory) {
       if ("trailingStep" in patch) { fields.push("trailing_step = ?"); values.push(patch.trailingStep == null ? null : Number(patch.trailingStep)); }
       if ("trailingActive" in patch) { fields.push("trailing_active = ?"); values.push(patch.trailingActive ? 1 : 0); }
       if ("protectionState" in patch) { fields.push("protection_state = ?"); values.push(String(patch.protectionState)); }
+      if ("monitor" in patch) { fields.push("monitor = ?"); values.push(patch.monitor === "ui" ? "ui" : "server"); }
       if (!fields.length) return existing;
+      // Strictly increasing so monitors can use it as a revision to detect edits.
       fields.push("updated_at = ?");
-      values.push(now, account || "", lotId);
+      values.push(Math.max(now, existing.updatedAt + 1), account || "", lotId);
       const result = db.prepare(`UPDATE lot_position SET ${fields.join(", ")}
         WHERE account = ? AND lot_id = ?`).run(...values);
       return result.changes ? this.get(account, lotId) : existing;

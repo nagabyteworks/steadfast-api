@@ -214,7 +214,8 @@ test("triggered orders cannot trail: manual close after partial fill converts re
 
 test("a split retains the original remainder and never places the selected exit from an ack or stale/wrong order terms", async t => {
   const { stops, calls, ready, options } = fixture(t);
-  const row = await ready();
+  const groupedSpec = { ...spec, lotId: "anchor-lot", groupId: "ENTRY-1" };
+  const row = await ready(groupedSpec);
   await stops.exit(row, 110, 25, "selected-lot-2");
   assert.equal(calls[1].fields.qty, "75");
   assert.equal(calls[1].fields.prctyp, "SL-LMT");
@@ -222,14 +223,14 @@ test("a split retains the original remainder and never places the selected exit 
   await stops.observe([snapshot(row)]);
   await stops.observe([snapshot(row, { quantity: 75, triggerPrice: 80 })]);
   const restart = createBrokerStops(options);
-  assert.equal(restart.get(spec.symbol, null).partial.selectedLotId, "selected-lot-2");
+  assert.equal(restart.get(spec.symbol, groupedSpec.lotId).partial.selectedLotId, "selected-lot-2");
   const reduced = snapshot(row, { quantity: 75 });
   await Promise.all([restart.observe([reduced]), stops.observe([reduced])]);
   assert.equal(calls.length, 3);
   assert.equal(calls[2].action, "PlaceOrder");
   assert.equal(calls[2].fields.qty, "25");
   assert.equal(calls[2].fields.prctyp, "LMT");
-  const splitting = restart.get(spec.symbol, null);
+  const splitting = restart.get(spec.symbol, groupedSpec.lotId);
   assert.equal(splitting.orderId, row.orderId);
   assert.equal(splitting.quantity, 75);
   assert.equal(splitting.partial.orderId, "order-3");

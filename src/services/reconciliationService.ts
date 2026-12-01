@@ -461,7 +461,9 @@ function createReconciliationService({
       }
       const missingStop = protection && protection.brokerEnabled(tsym) && rule.slPrice != null &&
         (!managed.length || (lotLedger?.listBySymbol(account, tsym) ?? [])
-          .some(lot => lot.remainingQuantity > 0 && !managed.some(row => row.lotId === null || row.lotId === lot.lotId)));
+          .some(lot => lot.remainingQuantity > 0 && !managed.some(row =>
+            row.lotId === null || row.lotId === lot.lotId ||
+            row.groupId != null && row.groupId === lot.entryOrderId)));
       const armedStatus = missingStop ? "ACTION REQUIRED" :
         managed.some(row => ["working", "exiting", "splitting"].includes(row.state)) ? "EXITING" :
           managed.some(row => row.state !== "armed") ? "OPEN – RECOVERING" : "OPEN – PROTECTED";

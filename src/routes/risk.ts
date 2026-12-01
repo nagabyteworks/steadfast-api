@@ -124,6 +124,9 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
         (req.body.stopPoints !== undefined && (!Number.isFinite(req.body.stopPoints) || req.body.stopPoints <= 0))) {
       return res.status(400).json({ message: "Boolean enabled and a positive stop distance are required" });
     }
+    if (!req.body.enabled) {
+      return res.status(409).json({ message: "Broker SL-LMT protection cannot be disabled" });
+    }
     try {
       await protection.setBrokerEnabled(req.params.tsym, req.body.enabled, req.body.stopPoints);
       return noStore(res).status(202).json({ enabled: req.body.enabled, confirmed: false });
@@ -142,6 +145,7 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
   router.put("/lot-wise/:tsym", locked(async (req, res) => {
     if (!tradingEnabled() || !protection) return res.status(403).json({ message: "Flattrade trading is disabled" });
     if (typeof req.body?.enabled !== "boolean") return res.status(400).json({ message: "Boolean enabled is required" });
+    if (!req.body.enabled) return res.status(409).json({ message: "Lot-wise protection cannot be disabled" });
     await protection.setLotWise(req.params.tsym, req.body.enabled);
     notifyChange();
     return noStore(res).json({ enabled: req.body.enabled });
@@ -155,8 +159,8 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
       }
       return noStore(res).json({
         rules: store.list(),
-        brokerStops: (protection?.stops.list() ?? []).map(({ symbol, lotId, trigger, target, step, state, orderId, message }) =>
-          ({ symbol, lotId, trigger, target, step, state, orderId, message })),
+        brokerStops: (protection?.stops.list() ?? []).map(({ symbol, lotId, groupId, trigger, target, step, state, orderId, message }) =>
+          ({ symbol, lotId, groupId, trigger, target, step, state, orderId, message })),
         lotWiseSymbols: protection ? store.lotWiseSymbols(protection.account) : [],
         brokerStopsDisabledSymbols: protection ? store.brokerStopsDisabledSymbols(protection.account) : [],
         reconciliation: store.listReconciliation(session?.userid || null),
@@ -176,6 +180,9 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
   router.post("/rules/:tsym/:operation(default|manual)", locked(async (req, res) => {
     const { stopPoints, targetPoints, trailPoints, trailingStop, targetTrailing, monitor, kind } = req.body || {};
     const manual = req.params.operation === "manual";
+    if (manual) {
+      return res.status(409).json({ message: "Protection is configured on the active lot group" });
+    }
     if (protection?.stops.get(req.params.tsym, null)) {
       return res.status(409).json({ message: "Edit the active broker protection instead of replacing its configuration" });
     }
@@ -187,13 +194,8 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
       return res.status(409).json({ message: "Turn off SL-LMT before enabling virtual Trailing Stoploss. Target trailing can move broker SL-LMT triggers." });
     }
     const isPositive = (value) => typeof value === "number" && Number.isFinite(value) && value > 0;
-    if ((stopPoints !== null && !isPositive(stopPoints)) || (targetPoints !== null && !isPositive(targetPoints)) ||
-        (stopPoints === null && targetPoints === null) || typeof trailingStop !== "boolean" ||
-        typeof targetTrailing !== "boolean" || (trailingStop && (stopPoints === null || targetTrailing)) ||
-        (targetTrailing && ((!manual && stopPoints === null) || targetPoints === null || !isPositive(trailPoints))) ||
-        (manual && !((kind === "stop" && stopPoints !== null && targetPoints === null) ||
-          (kind === "target" && stopPoints === null && targetPoints !== null))) ||
-        (!targetTrailing && trailPoints !== null) || !["server", "ui"].includes(monitor)) {
+    if (!isPositive(stopPoints) || !isPositive(targetPoints) || !isPositive(trailPoints) ||
+        trailingStop !== false || targetTrailing !== true || monitor !== "server") {
       return res.status(400).json({ message: "Invalid default protection configuration" });
     }
     let expectedRev = store.get(req.params.tsym)?.rev ?? null;
@@ -283,6 +285,13 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
       const existing = store.get(req.params.tsym);
       if (!existing || existing.status !== "armed") return res.status(404).json({ message: "No armed rule for this position" });
       const patch = req.body || {};
+      if (("monitor" in patch && patch.monitor !== "server") ||
+          ("mode" in patch && patch.mode !== "target_trail") ||
+          ("slPrice" in patch && patch.slPrice == null) ||
+          ("targetPrice" in patch && patch.targetPrice == null) ||
+          ("trailPoints" in patch && patch.trailPoints == null)) {
+        return res.status(400).json({ message: "Server target trailing and its SL/target levels are required" });
+      }
       if (protection?.lotWise(req.params.tsym) && patch.mode === "trailing_sl") {
         return res.status(400).json({ message: "Use a fixed symbol SL in Lot-wise mode, or enable broker target trailing on the lots." });
       }
@@ -311,7 +320,8 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
       if (protection?.brokerEnabled(rule.tsym) && rule.slPrice !== null &&
           Object.keys(patch).some(k => !["rev", "monitor"].includes(k))) {
         await protection.configureRule(rule, await protection.load(rule.tsym),
-          { applyTrigger: "slPrice" in patch || "slDelta" in patch, applyTrailing: "mode" in patch,
+          { applyTrigger: "slPrice" in patch || "slDelta" in patch,
+            applyTrailing: "mode" in patch || "trailPoints" in patch,
             applyTarget: "targetPrice" in patch || "targetDelta" in patch });
       }
       const rev = store.save(rule);
@@ -324,33 +334,17 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
   }));
 
   router.delete("/rules/:tsym", (req, res) => {
-    if (protection?.stops.get(req.params.tsym, null) ||
-        protection?.ownsSymbol(req.params.tsym) && !protection.lotWise(req.params.tsym) ||
-        protection?.isBusy(req.params.tsym)) {
-      return res.status(409).json({ message: "Disable broker protection and confirm cancellation before removing the rule" });
-    }
-    const removed = store.remove(req.params.tsym);
-    try {
-      const session = getSession();
-      const account = session?.userid || "";
-      store.clearReconciliationForSymbol(account, req.params.tsym);
-    } catch (error) {
-      store.clearReconciliationForSymbol("", req.params.tsym);
-    }
-    console.log(`Risk rule removed: ${req.params.tsym} (existed=${removed})`);
-    notifyChange();
-    noStore(res).json({ removed: true });
+    return res.status(409).json({ message: "Mandatory SL-LMT and target-trailing protection cannot be removed" });
   });
 
   // ===> Internal endpoints used by the WebSocket service
   // Rules monitored by the browser (monitor = "ui") are never handed to the WebSocket service.
   router.get("/internal/rules", internal, (req, res) => {
-    const rules = store.list().filter(rule => rule.status === "armed" && rule.monitor === "server" && !blockVirtual(rule.tsym));
     const milestones = (protection?.stops.list() ?? []).filter(row => row.state === "armed" && protection.canAdvance(row)).map(row => ({
       tsym: `@stop:${row.id}`, instrument: row.instrument, side: row.side, mode: "static",
       slPrice: null, targetPrice: row.target, rev: row.version, monitor: "server", requireExchange: true,
     }));
-    noStore(res).json({ rules: [...rules, ...milestones] });
+    noStore(res).json({ rules: milestones });
   });
 
   router.post("/internal/progress", internal, (req, res) => {
@@ -370,6 +364,9 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
 
   const trigger = (monitor) => async (req, res) => {
     const { tsym, reason, ltp, rev, quoteAt } = req.body || {};
+    if (typeof tsym === "string" && !tsym.startsWith("@stop:")) {
+      return res.status(409).json({ message: "Virtual exits are disabled; the broker SL-LMT owns exits" });
+    }
     // Monitors send when they saw the price; reject a replayed or delayed one.
     if (quoteAt !== undefined && !isFreshQuote(quoteAt)) {
       return res.status(409).json({ message: "Trigger price is stale" });
@@ -489,7 +486,8 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
     }
   };
   router.post("/internal/trigger", internal, trigger("server"));
-  router.post("/trigger", trigger("ui"));
+  router.post("/trigger", (_req, res) =>
+    res.status(409).json({ message: "Browser-side risk triggers are disabled" }));
 
   return router;
 };

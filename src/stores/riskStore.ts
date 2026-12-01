@@ -3,8 +3,8 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { nextExpiry } from "./sessionStore.js";
 
-const MONITORS = new Set(["server", "ui"]);
-const MODES = new Set(["static", "trailing_sl", "target_trail"]);
+const MONITORS = new Set(["server"]);
+const MODES = new Set(["target_trail"]);
 const COLUMNS = "tsym, instrument, side, entry, mode, sl_price, sl_points, target_price, trail_points, status, message, rev, expires_at, updated_at, monitor";
 
 const toRule = (row) => ({
@@ -46,12 +46,11 @@ function validateRule(tsym, input) {
   if (!["long", "short"].includes(rule.side)) fail("Invalid side");
   if (!MODES.has(rule.mode)) fail("Invalid mode");
   if (!MONITORS.has(rule.monitor)) fail("Invalid monitor");
-  if (!positive(rule.entry) || (rule.slPrice !== null && !positive(rule.slPrice))) fail("Entry and stop-loss prices must be positive");
-  if (rule.slPrice === null && rule.targetPrice === null) fail("A rule needs a stop-loss or a target");
-  if (rule.targetPrice !== null && !positive(rule.targetPrice)) fail("Invalid target price");
-  if (rule.mode === "trailing_sl" && (rule.slPrice === null || !positive(rule.slPoints))) fail("Trailing stop-loss needs positive points");
-  if (rule.mode === "target_trail" && (!positive(rule.trailPoints) || rule.targetPrice === null)) {
-    fail("Target trailing needs a target and positive trail points");
+  if (!positive(rule.entry) || !positive(rule.slPrice) || !positive(rule.slPoints)) {
+    fail("Server target trailing requires a positive stop-loss and stop distance");
+  }
+  if (!positive(rule.targetPrice) || !positive(rule.trailPoints)) {
+    fail("Server target trailing requires positive target and trailing points");
   }
   const long = rule.side === "long";
   if (rule.slPrice !== null && rule.targetPrice !== null && (long ? rule.targetPrice <= rule.slPrice : rule.targetPrice >= rule.slPrice)) {
@@ -112,6 +111,15 @@ function createRiskStore(directory) {
     .some((column) => column.name === "remaining_quantity")) {
     db.exec("ALTER TABLE broker_order_state ADD COLUMN remaining_quantity INTEGER");
   }
+  db.exec(`UPDATE risk_rule SET
+    mode='target_trail',
+    monitor='server',
+    sl_points=CASE WHEN sl_points > 0 THEN sl_points ELSE ABS(entry-sl_price) END,
+    trail_points=CASE WHEN trail_points > 0 THEN trail_points ELSE 10 END,
+    status=CASE WHEN sl_price > 0 AND target_price > 0 THEN status ELSE 'reconciliation_required' END,
+    message=CASE WHEN sl_price > 0 AND target_price > 0 THEN message
+      ELSE 'Target trailing requires verified stop-loss and target levels' END
+    WHERE mode != 'target_trail' OR monitor != 'server' OR trail_points IS NULL`);
   const selectAll = db.prepare(`SELECT ${COLUMNS} FROM risk_rule WHERE expires_at > ? ORDER BY tsym`);
   const selectOne = db.prepare(`SELECT ${COLUMNS} FROM risk_rule WHERE tsym = ? AND expires_at > ?`);
   const selectRev = db.prepare("SELECT rev FROM risk_rule WHERE tsym = ?");
@@ -180,24 +188,23 @@ function createRiskStore(directory) {
 
   return {
     db,
-    brokerStopsEnabled(account: string, symbol: string): boolean {
-      return !db.prepare("SELECT 1 FROM broker_stop_disabled WHERE account=? AND symbol=?").get(account, symbol);
+    brokerStopsEnabled(_account: string, _symbol: string): boolean {
+      return true;
     },
-    brokerStopsDisabledSymbols(account: string): string[] {
-      return db.prepare("SELECT symbol FROM broker_stop_disabled WHERE account=? ORDER BY symbol")
-        .all(account).map(row => String(row.symbol));
+    brokerStopsDisabledSymbols(_account: string): string[] {
+      return [];
     },
     setBrokerStopsEnabled(account: string, symbol: string, enabled: boolean) {
-      if (enabled) db.prepare("DELETE FROM broker_stop_disabled WHERE account=? AND symbol=?").run(account, symbol);
-      else db.prepare("INSERT OR IGNORE INTO broker_stop_disabled VALUES (?,?)").run(account, symbol);
+      if (!enabled) throw Object.assign(new Error("Broker SL-LMT protection cannot be disabled"), { status: 409 });
+      db.prepare("DELETE FROM broker_stop_disabled WHERE account=? AND symbol=?").run(account, symbol);
     },
     lotWiseSymbols(account: string): string[] {
       return db.prepare("SELECT symbol FROM lot_wise_symbol WHERE account=? ORDER BY symbol")
         .all(account).map(row => String(row.symbol));
     },
     setLotWise(account: string, symbol: string, enabled: boolean) {
-      if (enabled) db.prepare("INSERT OR IGNORE INTO lot_wise_symbol VALUES (?,?)").run(account, symbol);
-      else db.prepare("DELETE FROM lot_wise_symbol WHERE account=? AND symbol=?").run(account, symbol);
+      if (!enabled) throw Object.assign(new Error("Lot-wise protection cannot be disabled"), { status: 409 });
+      db.prepare("INSERT OR IGNORE INTO lot_wise_symbol VALUES (?,?)").run(account, symbol);
     },
     trackEntry(account: string, orderId: string, symbol: string, settings) {
       db.prepare("INSERT INTO trailing_entry VALUES (?,?,?,?,?)")
@@ -217,6 +224,9 @@ function createRiskStore(directory) {
     disableEntryLot(account: string, lotId: string, lifecycle: string) {
       db.prepare("INSERT OR REPLACE INTO trailing_lot_opt_out VALUES (?,?,?)").run(account, lotId, lifecycle);
     },
+    enableEntryLot(account: string, lotId: string) {
+      db.prepare("DELETE FROM trailing_lot_opt_out WHERE account=? AND lot_id=?").run(account, lotId);
+    },
     lotOptedOut(account: string, lotId: string, lifecycle: string) {
       return !!db.prepare("SELECT 1 FROM trailing_lot_opt_out WHERE account=? AND lot_id=? AND lifecycle=?")
         .get(account, lotId, lifecycle);
@@ -224,10 +234,6 @@ function createRiskStore(directory) {
     clearMissingConfiguration(account: string, symbol: string) {
       db.prepare(`DELETE FROM risk_reconciliation WHERE account=? AND tsym=? AND
         reason='Open position has no saved protection configuration to restore'`).run(account, symbol);
-    },
-    restoreVirtualLevels(symbol: string, sl: number, target: number) {
-      db.prepare(`UPDATE risk_rule SET mode='static', trail_points=NULL, sl_price=?, target_price=?,
-        rev=rev+1, updated_at=? WHERE tsym=? AND mode='target_trail'`).run(sl, target, Date.now(), symbol);
     },
     get(tsym) {
       const row = selectOne.get(tsym, Date.now());

@@ -158,7 +158,7 @@ function createLotLedger(directory) {
   });
 
   return {
-    applyProtectiveFill(account: string, positionId: string, symbol: string, lotId: string | null,
+    applyProtectiveFill(account: string, positionId: string, symbol: string, lotIds: string | string[] | null,
       orderId: string, filled: number, average: number) {
       db.exec("BEGIN IMMEDIATE");
       try {
@@ -169,8 +169,9 @@ function createLotLedger(directory) {
           const value = filled * average;
           const price = (value - Number(prior?.value ?? 0)) / delta;
           if (!Number.isFinite(price) || price <= 0) throw new Error("Invalid broker stop execution price");
+          const selected = lotIds === null ? null : new Set(Array.isArray(lotIds) ? lotIds : [lotIds]);
           const eligible = this.listBySymbol(account, symbol).filter(lot => lot.positionId === positionId &&
-            (lotId === null || lot.lotId === lotId) && lot.remainingQuantity > 0 && !lot.executionIntentId);
+            (selected === null || selected.has(lot.lotId)) && lot.remainingQuantity > 0 && !lot.executionIntentId);
           let left = delta;
           for (const lot of eligible) {
             const slice = Math.min(left, lot.remainingQuantity);

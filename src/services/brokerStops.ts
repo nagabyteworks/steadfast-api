@@ -44,6 +44,7 @@ function stopLimit(row: BrokerStopSpec & { tick: number }) {
 function validate(row: BrokerStopSpec & { tick: number }) {
   if (!["NFO", "BFO"].includes(row.exchange) || !text(row.symbol) || !["I", "M"].includes(row.product) ||
       !text(row.lifecycle) || (row.lotId !== null && !text(row.lotId)) ||
+      (row.groupId != null && (!text(row.groupId) || row.lotId === null)) ||
       !new RegExp(`^${row.exchange}\\|\\d+$`).test(row.instrument) ||
       !["long", "short"].includes(row.side) || !Number.isSafeInteger(row.quantity) || row.quantity <= 0) {
     throw stopError(400, "Invalid broker stop identity, lifecycle, side or quantity");
@@ -240,14 +241,18 @@ export function createBrokerStops({
     const remaining = row.quantity - row.filledQuantity;
     const selected = quantity === undefined ? remaining : quantity;
     if (!Number.isSafeInteger(selected) || selected <= 0 || selected > remaining) throw stopError(400, "Invalid exit quantity");
-    if (selectedLotId !== undefined && (!text(selectedLotId) || row.lotId !== null)) throw stopError(400, "Invalid selected lot");
+    if (selectedLotId !== undefined && (!text(selectedLotId) || row.lotId === null || !row.groupId)) {
+      throw stopError(400, "Invalid selected lot");
+    }
     const price = exitPrice(row, ltp);
     const session = sessionFor(row.account);
     if (selected === remaining) {
       const claimed = patch(row, { state: "exiting", pending: { kind: "exit", since: Date.now(), price } });
       return send(claimed, "ModifyOrder", orderFields(row, false, row.quantity, price), session);
     }
-    if (row.lotId !== null || row.state !== "armed") throw stopError(409, "Partial exit requires an untriggered aggregate stop");
+    if ((row.lotId !== null && !row.groupId) || row.state !== "armed") {
+      throw stopError(409, "Partial exit requires an untriggered aggregate or group stop");
+    }
     // The original protective order NEVER leaves the remainder. Flattrade's
     // ModifyOrder quantity is TOTAL, not unfilled quantity. Only after a book
     // confirms the reduction with zero fills can the selected LMT be placed.

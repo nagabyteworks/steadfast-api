@@ -11,6 +11,7 @@ import { createShoonyaRouter } from "../src/routes/shoonya.js";
 import { createSessionStore } from "../src/stores/sessionStore.js";
 import { createRiskStore } from "../src/stores/riskStore.js";
 import { createLotLedger } from "../src/stores/lotLedger.js";
+import { createTrailingProtection } from "../src/services/trailingProtection.js";
 
 type Router = RequestHandler;
 
@@ -83,15 +84,13 @@ test("lot routes register with the production stores and retain trading gates", 
   process.env.TRADING_ENABLED = "false";
   const managed = createFlattradeRouter(credentials, internalToken, async () => {}, undefined,
     null, "production", true, riskStore, null, lotLedger);
-  for (const action of ["exit", "trigger"]) {
-    assert.equal((await dispatch(managed, "POST", `/lots/test/${action}`)).status, 403);
-  }
+  assert.equal((await dispatch(managed, "POST", "/lots/test/exit")).status, 403);
+  await assert.rejects(dispatch(managed, "POST", "/lots/test/trigger"), /No route handled/);
   process.env.TRADING_ENABLED = "true";
   const legacy = createFlattradeRouter(credentials, internalToken, async () => {}, undefined,
     null, "development", false, null, null, lotLedger);
-  for (const action of ["exit", "trigger"]) {
-    assert.equal((await dispatch(legacy, "POST", `/lots/test/${action}`)).status, 403);
-  }
+  assert.equal((await dispatch(legacy, "POST", "/lots/test/exit")).status, 403);
+  await assert.rejects(dispatch(legacy, "POST", "/lots/test/trigger"), /No route handled/);
 });
 
 test("position and trade-book refresh failures suspend active risk rules", async (t) => {
@@ -197,6 +196,17 @@ test("development server-managed Flattrade uses .env credentials and live order 
   });
   const sessions = { flattrade: { usersession: "", userid: "" } };
   const calls = [];
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "steadfast-dev-managed-entry-"));
+  const riskStore = createRiskStore(directory);
+  const lotLedger = createLotLedger(directory);
+  t.after(() => {
+    riskStore.close();
+    lotLedger.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  const protection = createTrailingProtection({
+    store: riskStore, lots: lotLedger, account: "local-user", getSession: () => sessions.flattrade,
+  });
   const router = createFlattradeRouter(
     sessions,
     internalToken,
@@ -204,7 +214,12 @@ test("development server-managed Flattrade uses .env credentials and live order 
     async () => 50,
     null,
     "development",
-    true
+    true,
+    riskStore,
+    null,
+    lotLedger,
+    undefined,
+    protection
   );
   axios.post = async (url, body) => {
     calls.push({ url, body });
@@ -235,12 +250,16 @@ test("development server-managed Flattrade uses .env credentials and live order 
     ret: "DAY",
     ordersource: "API",
   };
-  const order = await dispatch(router, "POST", "/placeOrder", {}, {}, orderData);
+  const protectionHeader = { "x-steadfast-target-trail": JSON.stringify({
+    stopPoints: 10, targetPoints: 20, targetTrailing: true, trailPoints: 10,
+    trailingStop: false, monitor: "server",
+  }) };
+  const order = await dispatch(router, "POST", "/placeOrder", {}, protectionHeader, orderData);
   assert.equal(order.status, 200);
   assert.match(calls[1].body, /"uid":"local-user"/);
   assert.doesNotMatch(calls[1].body, /attacker-user/);
 
-  const tooLarge = await dispatch(router, "POST", "/placeOrder", {}, {}, { ...orderData, qty: "51" });
+  const tooLarge = await dispatch(router, "POST", "/placeOrder", {}, protectionHeader, { ...orderData, qty: "51" });
   assert.equal(tooLarge.status, 400);
   assert.equal(calls.length, 2);
 });
@@ -318,8 +337,14 @@ test("enabled legacy order routes remain available only for Shoonya", async (t) 
 test("production Flattrade accepts only NFO and BFO orders of 1 to 10 whole lots", async (t) => {
   const originalEnv = { ...process.env };
   const originalPost = axios.post;
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "steadfast-production-managed-entry-"));
+  const riskStore = createRiskStore(directory);
+  const lotLedger = createLotLedger(directory);
   t.after(() => {
     axios.post = originalPost;
+    riskStore.close();
+    lotLedger.close();
+    fs.rmSync(directory, { recursive: true, force: true });
     for (const key of ["NODE_ENV", "TRADING_ENABLED"]) {
       if (originalEnv[key] === undefined) delete process.env[key];
       else process.env[key] = originalEnv[key];
@@ -329,39 +354,55 @@ test("production Flattrade accepts only NFO and BFO orders of 1 to 10 whole lots
   process.env.TRADING_ENABLED = "true";
 
   const sessions = { flattrade: { usersession: "server-session", userid: "server-user" } };
+  const protection = createTrailingProtection({
+    store: riskStore, lots: lotLedger, account: "server-user", getSession: () => sessions.flattrade,
+  });
   const router = createFlattradeRouter(
     sessions,
     internalToken,
     undefined,
-    async (tradingSymbol) => ["NIFTY-TEST-CE", "TEST&+ CE"].includes(tradingSymbol) ? 50 : null
+    async (tradingSymbol) => ["NIFTY-TEST-CE", "TEST&+ CE"].includes(tradingSymbol) ? 50 : null,
+    null,
+    "production",
+    true,
+    riskStore,
+    null,
+    lotLedger,
+    undefined,
+    protection
   );
   const calls = [];
+  let orderSequence = 0;
   axios.post = async (url, body) => {
     calls.push({ url, body });
-    return { data: { stat: "Ok", norenordno: "mock-order" } };
+    return { data: { stat: "Ok", norenordno: `mock-order-${++orderSequence}` } };
   };
 
   const baseOrder = {
     exch: "NFO", tsym: "NIFTY-TEST-CE", qty: "50", uid: "injected-user",
     prctyp: "MKT", prc: "0", trantype: "B", prd: "M", ret: "DAY",
   };
-  const tooLarge = await dispatch(router, "POST", "/placeOrder", {}, {}, { ...baseOrder, qty: "550" });
+  const protectionHeader = { "x-steadfast-target-trail": JSON.stringify({
+    stopPoints: 10, targetPoints: 20, targetTrailing: true, trailPoints: 10,
+    trailingStop: false, monitor: "server",
+  }) };
+  const tooLarge = await dispatch(router, "POST", "/placeOrder", {}, protectionHeader, { ...baseOrder, qty: "550" });
   assert.equal(tooLarge.status, 400);
   assert.equal(calls.length, 0);
 
-  const partialLot = await dispatch(router, "POST", "/placeOrder", {}, {}, { ...baseOrder, qty: "75" });
+  const partialLot = await dispatch(router, "POST", "/placeOrder", {}, protectionHeader, { ...baseOrder, qty: "75" });
   assert.equal(partialLot.status, 400);
   assert.equal(calls.length, 0);
 
-  const multiLot = await dispatch(router, "POST", "/placeOrder", {}, {}, { ...baseOrder, qty: "500" });
+  const multiLot = await dispatch(router, "POST", "/placeOrder", {}, protectionHeader, { ...baseOrder, qty: "500" });
   assert.equal(multiLot.status, 200);
   calls.length = 0;
 
-  const wrongExchange = await dispatch(router, "POST", "/placeOrder", {}, {}, { ...baseOrder, exch: "MCX" });
+  const wrongExchange = await dispatch(router, "POST", "/placeOrder", {}, protectionHeader, { ...baseOrder, exch: "MCX" });
   assert.equal(wrongExchange.status, 403);
   assert.equal(calls.length, 0);
 
-  const unknownContract = await dispatch(router, "POST", "/placeOrder", {}, {}, { ...baseOrder, tsym: "UNKNOWN" });
+  const unknownContract = await dispatch(router, "POST", "/placeOrder", {}, protectionHeader, { ...baseOrder, tsym: "UNKNOWN" });
   assert.equal(unknownContract.status, 400);
   assert.equal(calls.length, 0);
 
@@ -371,12 +412,12 @@ test("production Flattrade accepts only NFO and BFO orders of 1 to 10 whole lots
     { prctyp: "2L" },
     { ordersource: "API&jData=other" },
   ]) {
-    const rejected = await dispatch(router, "POST", "/placeOrder", {}, {}, { ...baseOrder, ...extraFields });
+    const rejected = await dispatch(router, "POST", "/placeOrder", {}, protectionHeader, { ...baseOrder, ...extraFields });
     assert.equal(rejected.status, 400);
     assert.equal(calls.length, 0);
   }
 
-  const accepted = await dispatch(router, "POST", "/placeOrder", {}, {}, baseOrder);
+  const accepted = await dispatch(router, "POST", "/placeOrder", {}, protectionHeader, baseOrder);
   assert.equal(accepted.status, 200);
   assert.equal(calls.length, 1);
   assert.match(calls[0].body, /server-session/);
@@ -384,11 +425,11 @@ test("production Flattrade accepts only NFO and BFO orders of 1 to 10 whole lots
   assert.doesNotMatch(calls[0].body, /injected-user/);
   const [data, key] = calls[0].body.split("&jKey=");
   assert.equal(key, "server-session");
-  assert.deepEqual(JSON.parse(data.slice("jData=".length)), {
-    ...baseOrder, uid: "server-user", actid: "server-user",
-  });
+  const { remarks, ...sentOrder } = JSON.parse(data.slice("jData=".length));
+  assert.match(remarks, /^ste/);
+  assert.deepEqual(sentOrder, { ...baseOrder, uid: "server-user", actid: "server-user" });
 
-  const specialSymbol = await dispatch(router, "POST", "/placeOrder", {}, {}, { ...baseOrder, tsym: "TEST&+ CE" });
+  const specialSymbol = await dispatch(router, "POST", "/placeOrder", {}, protectionHeader, { ...baseOrder, tsym: "TEST&+ CE" });
   assert.equal(specialSymbol.status, 200);
   const [specialData, specialKey] = calls[1].body.split("&jKey=");
   assert.equal(specialKey, "server-session");
@@ -399,18 +440,18 @@ test("production Flattrade accepts only NFO and BFO orders of 1 to 10 whole lots
       response: { status: 400, data: { stat: "Not_Ok", emsg: "Rejected: insufficient funds" } },
     };
   };
-  const rejected = await dispatch(router, "POST", "/placeOrder", {}, {}, baseOrder);
+  const rejected = await dispatch(router, "POST", "/placeOrder", {}, protectionHeader, baseOrder);
   assert.equal(rejected.status, 502);
   assert.equal(rejected.body.message, "Flattrade rejected the order: Rejected: insufficient funds");
 
   axios.post = async () => {
     throw { response: { status: 400, data: { stat: "Not_Ok", emsg: "Invalid server-session" } } };
   };
-  const redacted = await dispatch(router, "POST", "/placeOrder", {}, {}, baseOrder);
+  const redacted = await dispatch(router, "POST", "/placeOrder", {}, protectionHeader, baseOrder);
   assert.doesNotMatch(redacted.body.message, /server-session/);
 
   axios.post = async () => { throw new Error("network failure"); };
-  const uncertain = await dispatch(router, "POST", "/placeOrder", {}, {}, baseOrder);
+  const uncertain = await dispatch(router, "POST", "/placeOrder", {}, protectionHeader, baseOrder);
   assert.match(uncertain.body.message, /uncertain.*automatic reconciliation/i);
 });
 

@@ -4,6 +4,7 @@ import type { PositionSide } from "../types/domain.js";
 export interface BrokerStopSpec {
   symbol: string;
   lotId: string | null;
+  groupId?: string | null;
   exchange: string;
   product: string;
   instrument: string;

@@ -9,7 +9,7 @@ import { createLotLedger } from "../src/stores/lotLedger.js";
 
 const input = (overrides = {}) => ({
   instrument: "NFO|123", side: "long", entry: 100, mode: "target_trail",
-  slPrice: 90, targetPrice: 120, trailPoints: 5, ...overrides,
+  slPrice: 90, slPoints: 10, targetPrice: 120, trailPoints: 5, monitor: "server", ...overrides,
 });
 
 test("a rule can be claimed once and progress is ignored after a user edit", (t) => {
@@ -33,19 +33,16 @@ test("a rule can be claimed once and progress is ignored after a user edit", (t)
 
 test("invalid rules are rejected", () => {
   assert.throws(() => validateRule("X", input({ mode: "bogus" })), /Invalid mode/);
-  assert.throws(() => validateRule("X", input({ trailPoints: null })), /Target trailing/);
+  assert.throws(() => validateRule("X", input({ trailPoints: null })), /positive target and trailing points/);
   assert.throws(() => validateRule("X", input({ targetPrice: 80 })), /profit side/);
-  assert.throws(() => validateRule("X", input({ slPrice: null, targetPrice: null })), /stop-loss or a target/);
-  assert.equal(validateRule("X", input({ slPrice: null })).slPrice, null);
+  assert.throws(() => validateRule("X", input({ slPrice: null })), /positive stop-loss/);
+  assert.throws(() => validateRule("X", input({ targetPrice: null })), /positive target/);
   assert.throws(() => validateRule("X", input({ instrument: "bad" })), /Invalid instrument/);
 });
 
-test("each mode validates its own required fields", () => {
-  const stat = validateRule("X", input({ mode: "static", trailPoints: null }));
-  assert.equal(stat.mode, "static");
-  assert.throws(() => validateRule("X", input({ mode: "trailing_sl", slPoints: null })), /./);
-  assert.throws(() => validateRule("X", input({ mode: "trailing_sl", slPrice: null, slPoints: 10 })), /./);
-  assert.throws(() => validateRule("X", input({ mode: "target_trail", targetPrice: null })), /./);
+test("only target trailing rules with complete SL/target levels are valid", () => {
+  assert.throws(() => validateRule("X", input({ mode: "static" })), /Invalid mode/);
+  assert.throws(() => validateRule("X", input({ mode: "trailing_sl" })), /Invalid mode/);
   assert.throws(() => validateRule("X", input({ side: "short", slPrice: 90, targetPrice: 95 })), /./);
   const short = validateRule("X", input({ side: "short", slPrice: 110, targetPrice: 80 }));
   assert.equal(short.side, "short");
@@ -104,36 +101,35 @@ test("exit orders are limit prices through the market because Flattrade rejects 
   assert.throws(() => marketableLimitPrice(undefined, true), /live price/);
 });
 
-test("rules accept and persist server or UI monitoring", (t) => {
+test("rules accept and persist server monitoring only", (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "steadfast-risk-test-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const store = createRiskStore(directory);
   t.after(() => store.close());
 
   assert.equal(validateRule("X", input()).monitor, "server");
-  assert.throws(() => validateRule("X", input({ monitor: "phone" })), /Invalid monitor/);
+  assert.throws(() => validateRule("X", input({ monitor: "ui" })), /Invalid monitor/);
   store.save(validateRule("SRV1", input()));
-  store.save(validateRule("UI1", input({ monitor: "ui" })));
   const monitors = Object.fromEntries(store.list().map((rule) => [rule.tsym, rule.monitor]));
-  assert.deepEqual(monitors, { SRV1: "server", UI1: "ui" });
+  assert.deepEqual(monitors, { SRV1: "server" });
 });
 
-test("UI monitoring selection persists across API restarts", (t) => {
+test("server-only monitoring persists across API restarts", (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "steadfast-risk-migration-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   let store = createRiskStore(directory);
-  store.save(validateRule("UI1", input({ monitor: "ui" })));
+  store.save(validateRule("SRV1", input()));
   store.close();
   store = createRiskStore(directory);
   t.after(() => store.close());
-  assert.equal(store.get("UI1").monitor, "ui");
+  assert.equal(store.get("SRV1").monitor, "server");
 });
 
 test("startup flags pending broker exits for reconciliation", (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "steadfast-risk-exit-recovery-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   let store = createRiskStore(directory);
-  store.save(validateRule("PENDING", input({ mode: "static", targetPrice: null, trailPoints: null })));
+  store.save(validateRule("PENDING", input()));
   assert.equal(store.claim("PENDING"), true);
   assert.equal(store.finish("PENDING", "exit_pending", "broker order accepted; fill unknown"), true);
   store.close();

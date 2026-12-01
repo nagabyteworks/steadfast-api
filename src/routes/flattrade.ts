@@ -212,41 +212,36 @@ const createFlattradeRouter = (
         if (!existing || existing.remainingQuantity <= 0) {
           return res.status(404).json({ message: "Active lot not found" });
         }
+        const body = req.body || {};
+        if ("protectionEnabled" in body && body.protectionEnabled !== true ||
+            "targetTrailing" in body && body.targetTrailing !== true ||
+            "monitor" in body && body.monitor !== "server") {
+          return res.status(409).json({ message: "Server SL-LMT and target trailing protection cannot be disabled" });
+        }
+        if (["trailingStopLoss", "highestFavourablePrice", "trailingActivationThreshold",
+          "trailingDistance", "trailingStep", "trailingActive"].some(field => field in body)) {
+          return res.status(400).json({ message: "Stop-loss trailing is not supported" });
+        }
         const patch: Record<string, any> = {};
-        for (const field of ["stopLoss", "target", "trailingStopLoss", "protectionEnabled",
-          "highestFavourablePrice", "trailingActivationThreshold", "trailingDistance",
-          "trailingStep", "trailingActive", "monitor"]) {
-          if (field in (req.body || {})) patch[field] = req.body[field];
+        for (const field of ["stopLoss", "target"]) {
+          if (field in body) patch[field] = body[field];
         }
-        if ("monitor" in patch && !["server", "ui"].includes(patch.monitor)) {
-          return res.status(400).json({ message: "Invalid lot monitor" });
-        }
-        if ("protectionEnabled" in patch &&
-            typeof patch.protectionEnabled !== "boolean") {
-          return res.status(400).json({ message: "Invalid lot protection state" });
-        }
-        for (const field of ["stopLoss", "target", "trailingStopLoss",
-          "trailingActivationThreshold", "trailingDistance", "trailingStep"]) {
+        for (const field of ["stopLoss", "target"]) {
           if (field in patch && patch[field] !== null &&
               (!Number.isFinite(Number(patch[field])) || Number(patch[field]) <= 0)) {
             return res.status(400).json({ message: `Invalid ${field}` });
           }
         }
-        const row = protection?.stops.get(existing.symbol, existing.lotId);
-        const toggling = "targetTrailing" in (req.body || {});
-        if (toggling && (typeof req.body.targetTrailing !== "boolean" || !protection)) {
-          return res.status(400).json({ message: "Invalid or unavailable broker target trailing" });
-        }
+        const row = protection?.stopForLot(existing);
         if (protection?.stops.get(existing.symbol, null) || protection?.isBusy(existing.symbol)) {
           return res.status(409).json({ message: "Position protection is active or changing" });
         }
-        if (toggling || row && Object.keys(patch).some(k => k !== "monitor") ||
-            protection?.brokerEnabled(existing.symbol) && patch.stopLoss != null) {
-          if (row && "stopLoss" in patch && patch.stopLoss == null) {
-            return res.status(409).json({ message: "Turn off SL-LMT and confirm broker cancellation before removing the trigger" });
+        if (Object.keys(patch).length) {
+          if (!protection) return res.status(409).json({ message: "Server broker protection is unavailable" });
+          if ("stopLoss" in patch && patch.stopLoss == null) {
+            return res.status(409).json({ message: "SL-LMT trigger cannot be removed" });
           }
-          await protection.exclusive(existing.symbol, () => protection.configureLot(existing, { ...patch,
-            targetTrailing: req.body.targetTrailing, trailPoints: req.body.trailPoints }));
+          await protection.exclusive(existing.symbol, () => protection.configureLot(existing, patch));
         }
         const lot = lotLedger.updateProtection(account, req.params.lotId, patch);
         notifyRiskChanged();
@@ -261,7 +256,7 @@ const createFlattradeRouter = (
       if (!managedLots(lot.symbol)) return lot;
       const saved = riskStore?.get(lot.symbol);
       const parent = saved?.mode === "target_trail" ? null : saved;
-      const managed = protection.stops.get(lot.symbol, lot.lotId);
+      const managed = protection.stopForLot(lot);
       const own = managed ? { ...lot, stopLoss: null, target: managed.step === null ? lot.target : null } :
         !lot.protectionEnabled ? { ...lot, stopLoss: null, target: null } : lot;
       const levels = effectiveLotLevels(own, parent, true);
@@ -282,8 +277,10 @@ const createFlattradeRouter = (
       if (monitor && watched.monitor !== monitor) {
         return reply(409, { message: `Lot is monitored by the ${watched.monitor}, not the ${monitor}`, lot });
       }
-      const symbolRule = managedLots(lot.symbol) ? null : riskStore?.get(lot.symbol);
-      const managedStop = protection?.stops.get(lot.symbol, lot.lotId) ?? protection?.stops.get(lot.symbol, null);
+      const managedStop = protection?.stopForLot(lot) ?? protection?.stops.get(lot.symbol, null);
+      if (!managedStop) {
+        return reply(409, { message: "A confirmed SL-LMT is required before this position can be exited" });
+      }
       if (managedStop) {
         if (reason !== "Manual exit") {
           const threshold = reason === "Stop-loss" ? watched.stopLoss : watched.target;
@@ -296,156 +293,23 @@ const createFlattradeRouter = (
         const price = await protection.exitPrice(ctx.position);
         const order = ctx.orders.find(o => o.norenordno === managedStop.orderId);
         const leaves = managedStop.quantity - Number(order?.fillshares || 0);
+        const groupQuantity = managedStop.groupId
+          ? lotLedger.listBySymbol(account, lot.symbol)
+            .filter(member =>
+              (member.entryOrderId || `legacy:${member.lotId}`) === managedStop.groupId &&
+              member.remainingQuantity > 0)
+            .reduce((sum, member) => sum + member.remainingQuantity, 0)
+          : managedStop.lotId === null ? ctx.opening.quantity : lot.remainingQuantity;
         if (!order || getOrderState(order) !== "active" || managedStop.side !== ctx.opening.side ||
-            leaves > ctx.opening.quantity || (managedStop.lotId && leaves !== lot.remainingQuantity)) {
+            managedStop.groupId && managedStop.groupId !== (lot.entryOrderId || `legacy:${lot.lotId}`) ||
+            managedStop.lotId === null && !managedStop.groupId ||
+            leaves > ctx.opening.quantity || leaves !== groupQuantity) {
           return reply(409, { message: "Stop quantity or side no longer matches the position" });
         }
-        await protection.stops.exit(managedStop, price, managedStop.lotId ? undefined : lot.remainingQuantity,
-          managedStop.lotId ? undefined : lot.lotId);
+        await protection.stops.exit(managedStop, price);
         return reply(202, { lot, brokerOrderId: managedStop.orderId });
       }
-      if (symbolRule?.mode === "target_trail" && protection) {
-        return reply(409, { message: "Verify broker position protection before submitting another exit" });
-      }
-      if (protection?.lotWise(lot.symbol)) {
-        const ctx = await protection.load(lot.symbol);
-        const exitSide = lot.side === "long" ? "S" : "B";
-        const pending = ctx.orders.filter(o => o.tsym === lot.symbol && o.exch === lot.exchange && o.prd === lot.productType &&
-          o.trantype === exitSide && getOrderState(o) !== "final");
-        const reserved = pending.reduce((sum, o) => sum + Number(o.qty) - Number(o.fillshares || 0), 0);
-        if (ctx.opening.side !== lot.side || !Number.isSafeInteger(reserved) || reserved < 0 ||
-            reserved + lot.remainingQuantity > ctx.opening.quantity ||
-            !ctx.trades.some(t => t.norenordno === lot.entryOrderId && t.tsym === lot.symbol)) {
-          return reply(409, { message: "Lot size or reserved exits no longer match the open position" });
-        }
-      }
-      if (symbolRule && ["triggered", "exit_pending", "exit_partially_filled"].includes(symbolRule.status)) {
-        return reply(409, { message: "A position-level exit is already in progress for this symbol", lot });
-      }
-      if (reason !== "Manual exit") {
-        const levels = effectiveLotLevels(watched, symbolRule);
-        if ((reason === "Stop-loss" ? levels.stopLoss : levels.target) == null) {
-          return reply(409, { message: `The position-level ${reason.toLowerCase()} overrides this lot's`, lot });
-        }
-      }
-      if (ltp != null && reason !== "Manual exit") {
-        const price = Number(ltp);
-        if (!Number.isFinite(price) || price <= 0) return reply(400, { message: "Invalid lot trigger price" });
-        if (lot.trailingStopLoss != null && lot.trailingDistance != null && lot.trailingActive) {
-          const candidate = Number((price - sign * Number(lot.trailingDistance)).toFixed(2));
-          if (sign * (candidate - Number(lot.trailingStopLoss)) > 0) {
-            lotLedger.updateProtection(account, lotId, {
-              stopLoss: candidate,
-              highestFavourablePrice: price,
-            });
-          }
-        } else if (lot.trailingDistance != null && lot.trailingActivationThreshold != null &&
-            sign * (price - Number(lot.trailingActivationThreshold)) >= 0) {
-          lotLedger.updateProtection(account, lotId, {
-            trailingActive: true,
-            highestFavourablePrice: price,
-            stopLoss: Number((price - sign * Number(lot.trailingDistance)).toFixed(2)),
-          });
-        }
-        const crossed = reason === "Stop-loss"
-          ? watched.stopLoss != null && sign * (price - Number(watched.stopLoss)) <= 0
-          : watched.target != null && sign * (price - Number(watched.target)) >= 0;
-        if (!crossed) return reply(409, { message: "Lot trigger price has not crossed its protection level" });
-      }
-      if (lot.status === "EXIT_PENDING" || lot.status === "EXIT_PARTIALLY_FILLED" ||
-          lot.status === "EXIT_COMPLETED") {
-        return reply(409, { lot, message: "Lot exit is already in progress or complete" });
-      }
-      let livePrice = Number(ltp);
-      if (!Number.isFinite(livePrice) || livePrice <= 0) {
-        const session = getStoredSession();
-        if (!session?.usersession || !session.userid) {
-          return reply(503, { lot, message: "Lot exit requires an active Flattrade session" });
-        }
-        try {
-          const positionPayload = `jKey=${session.usersession}&jData=${JSON.stringify({ uid: session.userid, actid: session.userid })}`;
-          const positionResponse = await axios.post(
-            "https://piconnect.flattrade.in/PiConnectAPI/PositionBook",
-            positionPayload,
-            { headers: { "Content-Type": "application/x-www-form-urlencoded" }, timeout: 10000 },
-          );
-
-          const position = Array.isArray(positionResponse.data)
-            ? positionResponse.data.find((item) => item?.tsym === lot.symbol &&
-              item?.exch === lot.exchange && item?.prd === lot.productType)
-            : null;
-          livePrice = Number(position?.lp);
-        } catch (error) {
-          return reply(502, { lot, message: "Lot exit requires a live price and broker reconciliation" });
-        }
-      }
-      if (!Number.isFinite(livePrice) || livePrice <= 0) {
-        return reply(400, { lot, message: "A live price is required for the lot exit" });
-      }
-      const intentId = `${lotId}:${randomUUID()}`;
-      const reserved = lotLedger.reserveExit(account, lotId, intentId);
-      if (!reserved.reserved) return reply(409, { lot: reserved.lot, message: reserved.reason });
-
-      const session = getStoredSession();
-      if (!session?.usersession || !session.userid) {
-        return reply(503, { lot: reserved.lot, message: "Lot exit reservation is unresolved: Flattrade session unavailable" });
-      }
-      const quantity = reserved.quantity;
-      const selling = lot.side === "long";
-      const exitPrice = Number.isFinite(livePrice) && livePrice > 0
-        ? livePrice
-        : null;
-      if (!exitPrice) {
-        return reply(400, { lot: reserved.lot, message: "A live price is required for the lot exit" });
-      }
-      const ticks = (exitPrice * (selling ? 1 - 0.02 : 1 + 0.02)) / 0.05;
-      const price = Math.max(0.05, (selling ? Math.floor(ticks) : Math.ceil(ticks)) * 0.05).toFixed(2);
-      const order = {
-        uid: session.userid,
-        actid: session.userid,
-        exch: lot.exchange,
-        tsym: encodeSymbol(lot.symbol),
-        qty: String(quantity),
-        prc: price,
-        prd: lot.productType,
-        trantype: selling ? "S" : "B",
-        prctyp: "LMT",
-        ret: "DAY",
-        ordersource: "API",
-      };
-      try {
-        const orderPayload = `jData=${JSON.stringify(order)}&jKey=${session.usersession}`;
-        const response = await axios.post("https://piconnect.flattrade.in/PiConnectAPI/PlaceOrder",
-          orderPayload, { headers: { "Content-Type": "application/x-www-form-urlencoded" }, timeout: 10000 });
-        if (response.data?.stat !== "Ok" || typeof response.data.norenordno !== "string" ||
-            !response.data.norenordno) {
-          // An explicit rejection placed nothing, so the lot can be exited or protected again.
-          if (response.data?.stat === "Not_Ok") {
-            lotLedger.releaseExit(account, lotId, "Flattrade rejected the lot exit order");
-          }
-          return reply(502, {
-            lot: lotLedger.get(account, lotId),
-            message: "Lot exit was rejected or returned without a broker order ID",
-          });
-        }
-        lotLedger.recordBrokerExit(account, lotId, intentId, response.data.norenordno,
-          `${reason}: Flattrade accepted exit order ${response.data.norenordno}; fill unconfirmed`);
-        if (reconciliationService) void reconciliationService.requestNow("lot_exit_submitted");
-        return reply(202, {
-          lot: lotLedger.get(account, lotId),
-          brokerOrderId: response.data.norenordno,
-          intentId,
-        });
-      } catch (error) {
-        lotLedger.updateProtection(account, lotId, {
-          protectionState: "RECONCILIATION_REQUIRED",
-        });
-        if (reconciliationService) void reconciliationService.requestNow("lot_exit_uncertain");
-        return reply(502, {
-          lot: lotLedger.get(account, lotId),
-          message: "Lot exit status is uncertain; automatic reconciliation will resolve the submission",
-        });
-      }
+      return reply(409, { message: "A confirmed SL-LMT is required before this position can be exited", lot });
     };
 
     const sendResult = (res, result) => res.status(result.status).json(result.body);
@@ -470,7 +334,7 @@ const createFlattradeRouter = (
       const parents = new Map<string, any>((riskStore?.list() ?? []).map((rule) => [rule.tsym, rule]));
       const lots = lotLedger.list(lotAccount())
         .filter(lot => managedLots(lot.symbol) ||
-          !protection?.stops.get(lot.symbol, lot.lotId) && !protection?.stops.get(lot.symbol, null))
+          !protection?.stopForLot(lot) && !protection?.stops.get(lot.symbol, null))
         .map(monitoredLot)
         .filter(lot => isLotMonitorable(lot, "server", managedLots(lot.symbol) ? null : parents.get(lot.symbol)));
       res.set("Cache-Control", "no-store").json({ lots: lots.map(lot => lotMonitorRule(lot,
@@ -525,35 +389,49 @@ const createFlattradeRouter = (
         return res.status(400).json({ message: "A symbol and a whole number of lots (minimum 1) are required" });
       }
       const eligible = lotLedger.listBySymbol(lotAccount(), symbol).filter(lot => {
-        const state = protection?.stops.get(symbol, lot.lotId)?.state;
+        const state = protection?.stopForLot(lot)?.state;
         return lot.remainingQuantity > 0 && (!isLotExitPending(lot) || state === "working") &&
           state !== "exiting" && lot.status !== "EXIT_COMPLETED" &&
           (!exchange || lot.exchange === exchange) && (!productType || lot.productType === productType);
       });
-      if (all) count = eligible.length;
-      if (!count || count > eligible.length) {
+      const groups = new Map<string, typeof eligible>();
+      for (const lot of eligible) {
+        const groupId = protection?.stopForLot(lot)?.groupId || lot.entryOrderId || `legacy:${lot.lotId}`;
+        groups.set(groupId, [...(groups.get(groupId) ?? []), lot]);
+      }
+      const exitGroups = [...groups.values()];
+      if (all) count = exitGroups.length;
+      if (!count || count > exitGroups.length) {
         return res.status(409).json({
-          message: `Only ${eligible.length} lot(s) of ${symbol} are available to exit`,
+          message: `Only ${exitGroups.length} lot group(s) of ${symbol} are available to exit`,
         });
       }
       const results = [];
-      for (const lot of eligible.slice(0, count)) {
-        const result = await performLotExit(lot.lotId, "Manual exit", ltp);
-        results.push({ lotId: lot.lotId, status: result.status, message: result.body.message });
-        if (result.status !== 202) break;
+      for (const group of exitGroups.slice(0, count)) {
+        const groupStop = protection?.stops.list(symbol).find(row =>
+          row.groupId && group.some(lot =>
+            row.groupId === (lot.entryOrderId || `legacy:${lot.lotId}`)));
+        const members = groupStop ? [group[0]] : group;
+        const outcomes = [];
+        for (const lot of members) {
+          const result = await performLotExit(lot.lotId, "Manual exit", ltp);
+          outcomes.push({ lotId: lot.lotId, status: result.status, message: result.body.message });
+          if (result.status !== 202) break;
+        }
+        results.push({ groupId: groupStop?.groupId || group[0].entryOrderId || `legacy:${group[0].lotId}`, outcomes });
+        if (outcomes.length !== members.length || outcomes.some(item => item.status !== 202)) break;
       }
-      const submitted = results.filter((item) => item.status === 202).length;
+      const submitted = results.filter(item =>
+        item.outcomes.length > 0 && item.outcomes.every(outcome => outcome.status === 202)).length;
       const body = { requested: count, submitted, results };
       if (submitted === 0) {
-        return res.status(results[0]?.status || 409).json({ ...body, message: results[0]?.message || "No lot exit was submitted" });
+        const failure = results.flatMap(item => item.outcomes).find(item => item.status !== 202);
+        return res.status(failure?.status || 409).json({ ...body, message: failure?.message || "No lot exit was submitted" });
       }
       res.status(202).json(body);
     });
     router.post("/lots/:lotId/exit", requireTradingEnabled, requireServerManagedTrading,
       async (req, res) => sendResult(res, await performLotExit(req.params.lotId, "Manual exit", req.body?.ltp)));
-    router.post("/lots/:lotId/trigger", requireTradingEnabled, requireServerManagedTrading,
-      async (req, res) => sendResult(res, await performLotExit(req.params.lotId,
-        req.body?.reason === "Target" ? "Target" : "Stop-loss", req.body?.ltp, { monitor: "ui" })));
     router.delete("/lots/:lotId", (req, res) => {
       const account = serverManagedAccount ? (process.env.FLATTRADE_CLIENT_ID || "") : (req.query.FLATTRADE_CLIENT_ID || "");
       const lot = lotLedger.get(account, req.params.lotId);
@@ -982,6 +860,9 @@ const createFlattradeRouter = (
       try { trailSettings = entryTrailSettings(req.headers["x-steadfast-target-trail"]); }
       catch (error) { return res.status(400).json({ message: error.message }); }
     }
+    if (restrictedTrading && !trailSettings) {
+      return res.status(409).json({ message: "Server target trailing and broker SL-LMT are required for every managed entry" });
+    }
     if (restrictedTrading) {
       if (Object.keys(jData).some((field) => !serverManagedOrderFields.has(field))) {
         return res.status(400).json({ message: "Unsupported server-managed order fields" });
@@ -1025,9 +906,12 @@ const createFlattradeRouter = (
 
       const currentSession = getSession(req);
       const currentStop = protection?.stops.list(jData.tsym)[0];
-      if (!trailSettings && currentStop && jData.trantype === (currentStop.side === "long" ? "B" : "S")) {
-        // Adding to an already protected symbol resizes its order, regardless of new-entry defaults.
-        trailSettings = { resizeOnly: true };
+      if (!trailSettings) {
+        if (currentStop && jData.trantype === (currentStop.side === "long" ? "B" : "S")) {
+          trailSettings = { resizeOnly: true };
+        } else {
+          return res.status(409).json({ message: "Mandatory server target trailing and SL-LMT settings are required" });
+        }
       }
       if (protection?.isBusy(jData.tsym) || protection?.stops.list(jData.tsym).some(stop =>
         jData.trantype === (stop.side === "long" ? "S" : "B"))) {

@@ -70,6 +70,8 @@ function createRiskStore(directory) {
   const db = new DatabaseSync(file);
   db.exec(`CREATE TABLE IF NOT EXISTS lot_wise_symbol (
     account TEXT NOT NULL, symbol TEXT NOT NULL, PRIMARY KEY(account,symbol));
+    CREATE TABLE IF NOT EXISTS broker_stop_disabled (
+    account TEXT NOT NULL, symbol TEXT NOT NULL, PRIMARY KEY(account,symbol));
     CREATE TABLE IF NOT EXISTS trailing_entry (
     account TEXT NOT NULL, order_id TEXT NOT NULL, symbol TEXT NOT NULL, settings TEXT NOT NULL,
     expires_at INTEGER NOT NULL, PRIMARY KEY(account,order_id));
@@ -178,6 +180,17 @@ function createRiskStore(directory) {
 
   return {
     db,
+    brokerStopsEnabled(account: string, symbol: string): boolean {
+      return !db.prepare("SELECT 1 FROM broker_stop_disabled WHERE account=? AND symbol=?").get(account, symbol);
+    },
+    brokerStopsDisabledSymbols(account: string): string[] {
+      return db.prepare("SELECT symbol FROM broker_stop_disabled WHERE account=? ORDER BY symbol")
+        .all(account).map(row => String(row.symbol));
+    },
+    setBrokerStopsEnabled(account: string, symbol: string, enabled: boolean) {
+      if (enabled) db.prepare("DELETE FROM broker_stop_disabled WHERE account=? AND symbol=?").run(account, symbol);
+      else db.prepare("INSERT OR IGNORE INTO broker_stop_disabled VALUES (?,?)").run(account, symbol);
+    },
     lotWiseSymbols(account: string): string[] {
       return db.prepare("SELECT symbol FROM lot_wise_symbol WHERE account=? ORDER BY symbol")
         .all(account).map(row => String(row.symbol));

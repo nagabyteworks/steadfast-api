@@ -49,8 +49,10 @@ function validate(row: BrokerStopSpec & { tick: number }) {
     throw stopError(400, "Invalid broker stop identity, lifecycle, side or quantity");
   }
   if (!exactPaise(row.tick) || paise(row.tick) < 1 ||
-      ![row.trigger, row.target, row.step].every(n => exactPaise(n) && paise(n) % paise(row.tick) === 0) ||
-      sign(row) * (row.target - row.trigger) <= 0) {
+      ![row.trigger, ...[row.target, row.step].filter(n => n !== null)]
+        .every(n => exactPaise(n) && paise(n) % paise(row.tick) === 0) ||
+      (row.target !== null && sign(row) * (row.target - row.trigger) <= 0) ||
+      (row.step !== null && row.target === null)) {
     throw stopError(400, "Broker stop prices and step must be positive, tick aligned and correctly ordered");
   }
   stopLimit(row);
@@ -178,7 +180,7 @@ export function createBrokerStops({
         });
         else patch(row, { state: "uncertain", message: "Broker acknowledgement uncertain; verify Flattrade, do not resubmit" });
       }
-      throw stopError(502, explicitRejection ? "Flattrade rejected the order request" :
+      throw stopError(502, explicitRejection ? `Flattrade rejected the order request: ${response.emsg}` :
         "Broker acknowledgement uncertain; verify Flattrade, do not resubmit",
         explicitRejection ? "BROKER_REJECTED" : "BROKER_UNCERTAIN");
     }
@@ -223,6 +225,7 @@ export function createBrokerStops({
 
   async function advance(ref: BrokerStopRow, ltp: number) {
     const row = actionable(ref);
+    if (row.target === null || row.step === null) throw stopError(409, "Target trailing is not enabled for this stop");
     if (!positive(ltp)) throw stopError(400, "Invalid live price");
     const direction = sign(row);
     if (direction * (ltp - row.target) < 0) return row;

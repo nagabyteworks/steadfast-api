@@ -298,7 +298,7 @@ function createReconciliationService({
             if (matching.length > 1) throw new Error("Ambiguous position for target trailing");
             await protection.exclusive(entry.symbol, () => protection.onEntry(entry, matching[0], trades, orders));
           } catch (error) {
-            protectionErrors.set(entry.symbol, `Broker trailing protection not confirmed: ${error.status ? error.message : "verify order and fill history"}`);
+            protectionErrors.set(entry.symbol, `Broker SL-LMT not confirmed: ${error.status ? error.message : "verify order and fill history"}`);
             if (error.status === 502 || error.status === 400) store.forgetEntry(account, entry.orderId);
           }
         }
@@ -407,6 +407,17 @@ function createReconciliationService({
         averageEntryPrice: currentAverageEntry(position, trades, opening),
       };
 
+      if (protection && !orderMismatch && !protection.isBusy(tsym)) {
+        try {
+          await protection.exclusive(tsym, () => protection.ensureBrokerStops(position, trades, orders));
+          for (const row of protection.stops.list(tsym)) ownedIds.add(row.orderId);
+        } catch (error) {
+          discrepancies++;
+          unresolved++;
+          setActionRequired(tsym, rule, `Broker SL-LMT not confirmed: ${error.status ? error.message : "verify broker orders and lot executions"}`);
+          continue;
+        }
+      }
       const managed = protection?.stops.list(tsym) ?? [];
       if (!orderMismatch && (managed.length || protection?.lotWise(tsym)) && !protection.isBusy(tsym)) {
         try {
@@ -448,11 +459,15 @@ function createReconciliationService({
         unresolved++;
         continue;
       }
-      const missingStop = protection && rule.mode === "target_trail" && !managed.length && !protection.lotWise(tsym);
+      const missingStop = protection && protection.brokerEnabled(tsym) && rule.slPrice != null &&
+        (!managed.length || (lotLedger?.listBySymbol(account, tsym) ?? [])
+          .some(lot => lot.remainingQuantity > 0 && !managed.some(row => row.lotId === null || row.lotId === lot.lotId)));
       const armedStatus = missingStop ? "ACTION REQUIRED" :
         managed.some(row => ["working", "exiting", "splitting"].includes(row.state)) ? "EXITING" :
           managed.some(row => row.state !== "armed") ? "OPEN – RECOVERING" : "OPEN – PROTECTED";
-      if (missingStop && rule.status === "armed" && !pendingOrders.length) {
+      if (missingStop && !pendingOrders.length &&
+          (rule.status === "armed" || rule.message?.includes("Broker SL-LMT"))) {
+        setActionRequired(tsym, rule, rule.message || "Broker SL-LMT coverage is incomplete. Verify orders before explicitly enabling it again.");
         positionStatuses[tsym] = "ACTION REQUIRED";
         unresolved++;
         continue;

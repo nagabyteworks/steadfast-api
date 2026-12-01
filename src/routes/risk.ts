@@ -117,7 +117,28 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
     }
   };
   const blockVirtual = symbol => protection && (protection.lotWise(symbol) || protection.ownsSymbol(symbol) ||
-    store.get(symbol)?.mode === "target_trail" || protection.isBusy(symbol));
+    protection.isBusy(symbol));
+  router.put("/broker-stop/:tsym", locked(async (req, res) => {
+    if (!tradingEnabled() || !protection) return res.status(403).json({ message: "Flattrade trading is disabled" });
+    if (typeof req.body?.enabled !== "boolean" ||
+        (req.body.stopPoints !== undefined && (!Number.isFinite(req.body.stopPoints) || req.body.stopPoints <= 0))) {
+      return res.status(400).json({ message: "Boolean enabled and a positive stop distance are required" });
+    }
+    try {
+      await protection.setBrokerEnabled(req.params.tsym, req.body.enabled, req.body.stopPoints);
+      return noStore(res).status(202).json({ enabled: req.body.enabled, confirmed: false });
+    } finally { notifyChange(); }
+  }));
+  router.patch("/broker-stop/:tsym", locked(async (req, res) => {
+    if (!tradingEnabled() || !protection) return res.status(403).json({ message: "Flattrade trading is disabled" });
+    if (!Number.isFinite(req.body?.trigger) || req.body.trigger <= 0) {
+      return res.status(400).json({ message: "A positive SL-LMT trigger price is required" });
+    }
+    try {
+      await protection.setTrigger(req.params.tsym, req.body.trigger);
+      return noStore(res).status(202).json({ confirmed: false });
+    } finally { notifyChange(); }
+  }));
   router.put("/lot-wise/:tsym", locked(async (req, res) => {
     if (!tradingEnabled() || !protection) return res.status(403).json({ message: "Flattrade trading is disabled" });
     if (typeof req.body?.enabled !== "boolean") return res.status(400).json({ message: "Boolean enabled is required" });
@@ -137,6 +158,7 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
         brokerStops: (protection?.stops.list() ?? []).map(({ symbol, lotId, trigger, target, step, state, orderId, message }) =>
           ({ symbol, lotId, trigger, target, step, state, orderId, message })),
         lotWiseSymbols: protection ? store.lotWiseSymbols(protection.account) : [],
+        brokerStopsDisabledSymbols: protection ? store.brokerStopsDisabledSymbols(protection.account) : [],
         reconciliation: store.listReconciliation(session?.userid || null),
         reconciliationStatus: reconciliationService?.getStatus() ?? null,
       });
@@ -154,12 +176,15 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
   router.post("/rules/:tsym/:operation(default|manual)", locked(async (req, res) => {
     const { stopPoints, targetPoints, trailPoints, trailingStop, targetTrailing, monitor, kind } = req.body || {};
     const manual = req.params.operation === "manual";
-    if (protection?.ownsSymbol(req.params.tsym) && (!manual || !protection.lotWise(req.params.tsym))) {
+    if (protection?.stops.get(req.params.tsym, null)) {
       return res.status(409).json({ message: "Edit the active broker protection instead of replacing its configuration" });
     }
     if (protection && targetTrailing && !tradingEnabled()) return res.status(403).json({ message: "Trading is disabled" });
     if (protection?.lotWise(req.params.tsym) && trailingStop) {
       return res.status(400).json({ message: "Use a fixed symbol SL in Lot-wise mode, or enable broker target trailing on the lots." });
+    }
+    if (protection?.brokerEnabled(req.params.tsym) && trailingStop) {
+      return res.status(409).json({ message: "Turn off SL-LMT before enabling virtual Trailing Stoploss. Target trailing can move broker SL-LMT triggers." });
     }
     const isPositive = (value) => typeof value === "number" && Number.isFinite(value) && value > 0;
     if ((stopPoints !== null && !isPositive(stopPoints)) || (targetPoints !== null && !isPositive(targetPoints)) ||
@@ -219,8 +244,12 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
       const saved = manual
         ? store.saveManual(session.userid, position.prd, opening, rule, expectedRev, kind)
         : store.saveDefault(session.userid, position.prd, opening, rule, expectedRev);
-      if (protection && saved.mode === "target_trail") {
-        await protection.configureRule(saved, await protection.load(saved.tsym));
+      if (protection?.brokerEnabled(saved.tsym) && saved.slPrice !== null &&
+          (!manual || kind === "stop" || targetTrailing || !protection.ownsSymbol(saved.tsym))) {
+        if (!tradingEnabled()) throw Object.assign(new Error("Trading is disabled; broker SL-LMT was not placed"), { status: 403 });
+        await protection.configureRule(saved, await protection.load(saved.tsym), {
+          applyTrigger: kind === "stop", applyTarget: !manual, applyTrailing: !manual || targetTrailing,
+        });
       }
       notifyChange();
       noStore(res).json(saved);
@@ -238,7 +267,8 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
         : error.code === "ECONNABORTED" || error.code === "ETIMEDOUT"
           ? "Position needs reconciliation: broker request timed out"
           : "Position needs reconciliation: broker request failed or protection could not be verified";
-      return failReconciliation(session.userid, reason,
+      return failReconciliation(session.userid,
+        saving && protection?.brokerEnabled(req.params.tsym) ? `Broker SL-LMT not confirmed: ${reason}` : reason,
         error.status || (error.message.startsWith("Position needs reconciliation:") ? 409 : 502));
     }
   }));
@@ -256,9 +286,9 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
       if (protection?.lotWise(req.params.tsym) && patch.mode === "trailing_sl") {
         return res.status(400).json({ message: "Use a fixed symbol SL in Lot-wise mode, or enable broker target trailing on the lots." });
       }
-      const managed = protection?.stops.get(req.params.tsym, null) != null ||
-        existing.mode === "target_trail" && !protection?.lotWise(req.params.tsym);
-      if (protection && (managed || patch.mode === "target_trail") && !tradingEnabled()) {
+      const managed = protection?.ownsSymbol(req.params.tsym);
+      if (protection && (managed || protection.brokerEnabled(req.params.tsym)) && !tradingEnabled() &&
+          Object.keys(patch).some(k => !["rev", "monitor"].includes(k))) {
         return res.status(403).json({ message: "Trading is disabled" });
       }
       if ("rev" in patch && (!Number.isSafeInteger(patch.rev) || patch.rev !== existing.rev)) {
@@ -272,15 +302,17 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
       if ("slDelta" in patch) merged.slPrice = shift(merged.slPrice, patch.slDelta);
       if ("targetDelta" in patch) merged.targetPrice = shift(merged.targetPrice, patch.targetDelta);
       const rule = validateRule(req.params.tsym, merged);
-      if (protection && managed && patch.mode === "static") {
-        await protection.disableSymbol(req.params.tsym);
-        if (existing.monitor !== rule.monitor) store.save({ ...existing, monitor: rule.monitor });
-        notifyChange();
-        return noStore(res).status(202).json(store.get(req.params.tsym));
+      if (protection?.brokerEnabled(rule.tsym) && rule.mode === "trailing_sl") {
+        return res.status(409).json({ message: "Turn off SL-LMT before enabling virtual Trailing Stoploss. Target trailing can move broker SL-LMT triggers." });
       }
-      if (protection && rule.mode === "target_trail" && Object.keys(patch).some(k => !["rev", "monitor"].includes(k))) {
-        if (rule.slPrice == null) return res.status(409).json({ message: "Broker target trailing requires a fixed stop-loss" });
-        await protection.configureRule(rule, await protection.load(rule.tsym));
+      if (managed && rule.slPrice === null) {
+        return res.status(409).json({ message: "Turn off SL-LMT and wait for broker cancellation before removing the trigger" });
+      }
+      if (protection?.brokerEnabled(rule.tsym) && rule.slPrice !== null &&
+          Object.keys(patch).some(k => !["rev", "monitor"].includes(k))) {
+        await protection.configureRule(rule, await protection.load(rule.tsym),
+          { applyTrigger: "slPrice" in patch || "slDelta" in patch, applyTrailing: "mode" in patch,
+            applyTarget: "targetPrice" in patch || "targetDelta" in patch });
       }
       const rev = store.save(rule);
       console.log(`Risk rule saved: ${rule.tsym} monitor=${rule.monitor} mode=${rule.mode} sl=${rule.slPrice} target=${rule.targetPrice} trail=${rule.trailPoints} rev=${rev}`);

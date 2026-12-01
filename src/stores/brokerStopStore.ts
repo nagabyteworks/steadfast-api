@@ -11,8 +11,8 @@ export interface BrokerStopSpec {
   side: PositionSide;
   quantity: number;
   trigger: number;
-  target: number;
-  step: number;
+  target: number | null;
+  step: number | null;
   tick: number;
 }
 

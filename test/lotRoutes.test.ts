@@ -8,11 +8,19 @@ import axios from "./helpers/axios.js";
 import { createFlattradeRouter } from "../src/routes/flattrade.js";
 import { createLotLedger } from "../src/stores/lotLedger.js";
 import { createRiskStore } from "../src/stores/riskStore.js";
-import { planLotSync } from "../src/domain/lotSync.js";
+import { effectiveLotLevels, planLotSync } from "../src/domain/lotSync.js";
 
 const tsym = "NIFTY01DEC26C26150";
 const position = { tsym, exch: "NFO", prd: "M", netqty: "150", netavgprc: "100", ls: "75", lp: "100" };
 const trades = [{ tsym, exch: "NFO", prd: "M", trantype: "B", norenordno: "A1", flqty: "150", flprc: "100", fltm: "01-12-2026 09:15:00" }];
+
+test("independent symbol and lot protection uses the first crossing for long and short positions", () => {
+  const parent = { status: "armed", slPrice: 95, targetPrice: 120 };
+  assert.deepEqual(effectiveLotLevels({ side: "long", stopLoss: 90, target: 110 }, parent, true),
+    { stopLoss: 95, target: 110 });
+  assert.deepEqual(effectiveLotLevels({ side: "short", stopLoss: 110, target: 90 },
+    { ...parent, slPrice: 105, targetPrice: 80 }, true), { stopLoss: 105, target: 90 });
+});
 
 function dispatch(router: RequestHandler, method: string, url: string, body: Record<string, any> = {},
   headers: Record<string, string> = {}) {

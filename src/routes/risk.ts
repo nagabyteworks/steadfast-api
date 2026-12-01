@@ -154,10 +154,13 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
   router.post("/rules/:tsym/:operation(default|manual)", locked(async (req, res) => {
     const { stopPoints, targetPoints, trailPoints, trailingStop, targetTrailing, monitor, kind } = req.body || {};
     const manual = req.params.operation === "manual";
-    if (protection?.ownsSymbol(req.params.tsym)) {
+    if (protection?.ownsSymbol(req.params.tsym) && (!manual || !protection.lotWise(req.params.tsym))) {
       return res.status(409).json({ message: "Edit the active broker protection instead of replacing its configuration" });
     }
     if (protection && targetTrailing && !tradingEnabled()) return res.status(403).json({ message: "Trading is disabled" });
+    if (protection?.lotWise(req.params.tsym) && trailingStop) {
+      return res.status(400).json({ message: "Use a fixed symbol SL in Lot-wise mode, or enable broker target trailing on the lots." });
+    }
     const isPositive = (value) => typeof value === "number" && Number.isFinite(value) && value > 0;
     if ((stopPoints !== null && !isPositive(stopPoints)) || (targetPoints !== null && !isPositive(targetPoints)) ||
         (stopPoints === null && targetPoints === null) || typeof trailingStop !== "boolean" ||
@@ -168,22 +171,19 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
         (!targetTrailing && trailPoints !== null) || !["server", "ui"].includes(monitor)) {
       return res.status(400).json({ message: "Invalid default protection configuration" });
     }
-    let expectedRev;
-    try {
-      expectedRev = store.beginReconciliation(req.params.tsym);
-    } catch (error) {
-      return res.status(error.status || 503).json({ message: error.status ? error.message : "Unable to suspend protection for reconciliation" });
-    }
+    let expectedRev = store.get(req.params.tsym)?.rev ?? null;
+    let saving = false;
     const failReconciliation = (account, reason, status = 409) => {
       try {
         store.markReconciliationRequired(account, req.params.tsym, expectedRev, reason);
       } catch (error) {
         console.error("Unable to persist reconciliation status", { tsym: req.params.tsym, code: error.code });
-        return res.status(503).json({ message: "ACTION REQUIRED" });
+        return res.status(503).json({ message: "Protection status could not be saved. Verify broker orders and API availability before retrying." });
       }
       return res.status(status).json({
         status: "RECONCILIATION_REQUIRED",
-        message: "OPEN – RECOVERING",
+        message: reason,
+        reason: `${reason}. Refresh broker positions and orders; verify the broker session before retrying protection.`,
       });
     };
     let session;
@@ -210,6 +210,12 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
         slPoints: stopPoints, targetPrice: targetPoints === null ? null : round(opening.openingPrice + sign * targetPoints),
         trailPoints: targetTrailing ? trailPoints : null, monitor,
       });
+      if ((store.get(req.params.tsym)?.rev ?? null) !== expectedRev) {
+        throw Object.assign(new Error("Position needs reconciliation: protection changed while refreshing the position. Refresh and retry."), { status: 409 });
+      }
+      if (manual) store.clearMissingConfiguration(session.userid, req.params.tsym);
+      expectedRev = store.beginReconciliation(req.params.tsym);
+      saving = true;
       const saved = manual
         ? store.saveManual(session.userid, position.prd, opening, rule, expectedRev, kind)
         : store.saveDefault(session.userid, position.prd, opening, rule, expectedRev);
@@ -220,10 +226,15 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
       noStore(res).json(saved);
     } catch (error) {
       console.error("Default protection reconciliation failed", { tsym: req.params.tsym, code: error.code });
-      if (error.code === "RECONCILIATION_REQUIRED") {
-        return res.status(409).json({ status: error.code, message: error.message });
+      if (!saving && error.status === 400) {
+        return res.status(400).json({ message: `Cannot set protection: ${error.message}. Reduce the distance in points or edit the existing level.` });
       }
-      const reason = error.message.startsWith("Position needs reconciliation:") ? error.message
+      if (error.code === "RECONCILIATION_REQUIRED") {
+        const recovery = store.listReconciliation(session.userid).find(item => item.tsym === req.params.tsym);
+        return res.status(409).json({ status: error.code, message: error.message,
+          reason: `${recovery?.message || error.message}. Refresh broker positions and orders; resolve the discrepancy before retrying protection.` });
+      }
+      const reason = error.status || error.message.startsWith("Position needs reconciliation:") ? error.message
         : error.code === "ECONNABORTED" || error.code === "ETIMEDOUT"
           ? "Position needs reconciliation: broker request timed out"
           : "Position needs reconciliation: broker request failed or protection could not be verified";
@@ -242,7 +253,11 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
       const existing = store.get(req.params.tsym);
       if (!existing || existing.status !== "armed") return res.status(404).json({ message: "No armed rule for this position" });
       const patch = req.body || {};
-      const managed = protection?.ownsSymbol(req.params.tsym);
+      if (protection?.lotWise(req.params.tsym) && patch.mode === "trailing_sl") {
+        return res.status(400).json({ message: "Use a fixed symbol SL in Lot-wise mode, or enable broker target trailing on the lots." });
+      }
+      const managed = protection?.stops.get(req.params.tsym, null) != null ||
+        existing.mode === "target_trail" && !protection?.lotWise(req.params.tsym);
       if (protection && (managed || patch.mode === "target_trail") && !tradingEnabled()) {
         return res.status(403).json({ message: "Trading is disabled" });
       }
@@ -277,7 +292,9 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
   }));
 
   router.delete("/rules/:tsym", (req, res) => {
-    if (protection?.ownsSymbol(req.params.tsym) || protection?.isBusy(req.params.tsym)) {
+    if (protection?.stops.get(req.params.tsym, null) ||
+        protection?.ownsSymbol(req.params.tsym) && !protection.lotWise(req.params.tsym) ||
+        protection?.isBusy(req.params.tsym)) {
       return res.status(409).json({ message: "Disable broker protection and confirm cancellation before removing the rule" });
     }
     const removed = store.remove(req.params.tsym);
@@ -435,7 +452,7 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
         noStore(res).json({ handled: true, status: "reconciliation_required" });
       } catch (markError) {
         console.error("Unable to persist reconciliation status", { tsym, code: markError.code });
-        res.status(503).json({ message: "ACTION REQUIRED" });
+        res.status(503).json({ message: "Exit status could not be saved. Verify Flattrade orders before attempting another exit." });
       }
     }
   };

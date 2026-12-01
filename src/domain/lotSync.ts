@@ -103,10 +103,21 @@ export const planLotSync = ({ position, trades, lotSize, existingLots }) => {
   return { lots: planned, staleIds };
 };
 
-// The position-level (parent) rule has priority: while it is armed and sets a stop-loss, lots' stop-losses
-// are ignored, and likewise for targets. Levels the parent leaves unset stay active on the lots.
-export const effectiveLotLevels = (lot, symbolRule) => {
+// In lot-wise mode both scopes stay active; the nearer level crosses first.
+// Outside lot-wise mode the aggregate rule owns each level it sets.
+export const effectiveLotLevels = (lot, symbolRule, independent = false) => {
   const parentArmed = symbolRule?.status === "armed";
+  if (independent && parentArmed) {
+    const first = (own, parent, stop) => {
+      if (own == null) return parent ?? null;
+      if (parent == null) return own;
+      return (lot.side === "long") === stop ? Math.max(own, parent) : Math.min(own, parent);
+    };
+    return {
+      stopLoss: first(lot.stopLoss, symbolRule.slPrice, true),
+      target: first(lot.target, symbolRule.targetPrice, false),
+    };
+  }
   return {
     stopLoss: parentArmed && symbolRule.slPrice != null ? null : lot.stopLoss,
     target: parentArmed && symbolRule.targetPrice != null ? null : lot.target,

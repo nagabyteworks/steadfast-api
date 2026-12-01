@@ -206,9 +206,42 @@ test("manual protection uses reconciled fills and discards a stale lifecycle", a
   response = await dispatch(router, "POST", "/rules/NIFTYCE/manual", stop);
   assert.equal(response.status, 409);
   assert.equal(response.body.status, "RECONCILIATION_REQUIRED");
-  assert.equal(response.body.message, "OPEN – RECOVERING");
+  assert.match(response.body.message, /Position needs reconciliation:/);
   assert.equal(store.get("NIFTYCE").status, "reconciliation_required");
   assert.deepEqual([store.get("NIFTYCE").slPrice, store.get("NIFTYCE").targetPrice], [140, 170]);
+});
+
+test("manual protection clears only the missing-configuration flag after verifying the position", async t => {
+  const { router, store } = setup(t, { tradingDay: () => "2026-11-26" });
+  const originalPost = axios.post;
+  t.after(() => { axios.post = originalPost; });
+  axios.post = async url => ({ data: url.endsWith("/TradeBook") ? liveTrades : [livePosition] });
+  store.markReconciliationRequired("test", "NIFTYCE", null,
+    "Open position has no saved protection configuration to restore");
+  const stop = { kind: "stop", stopPoints: 10, targetPoints: null, trailingStop: false,
+    targetTrailing: false, trailPoints: null, monitor: "server" };
+  const response = await dispatch(router, "POST", "/rules/NIFTYCE/manual", stop);
+  assert.equal(response.status, 200);
+  assert.equal(response.body.slPrice, 140);
+  assert.deepEqual(store.listReconciliation("test"), []);
+});
+
+test("an invalid SL distance explains the action and does not poison the existing target or block retry", async t => {
+  const { router, store } = setup(t, { tradingDay: () => "2026-11-26" });
+  const originalPost = axios.post;
+  t.after(() => { axios.post = originalPost; });
+  seed(store, { slPrice: null, slPoints: null });
+  axios.post = async url => ({ data: url.endsWith("/TradeBook") ? liveTrades : [livePosition] });
+  const stop = { kind: "stop", stopPoints: 200, targetPoints: null, trailingStop: false,
+    targetTrailing: false, trailPoints: null, monitor: "server" };
+  const invalid = await dispatch(router, "POST", "/rules/NIFTYCE/manual", stop);
+  assert.equal(invalid.status, 400);
+  assert.match(invalid.body.message, /positive.*Reduce the distance/);
+  assert.equal(store.get("NIFTYCE").status, "armed");
+  assert.equal(store.get("NIFTYCE").targetPrice, 170);
+  const valid = await dispatch(router, "POST", "/rules/NIFTYCE/manual", { ...stop, stopPoints: 10 });
+  assert.equal(valid.status, 200);
+  assert.deepEqual([valid.body.slPrice, valid.body.targetPrice], [140, 170]);
 });
 
 test("unidentified carry-forward is flagged and the stale rule stays suspended across restarts", async (t) => {

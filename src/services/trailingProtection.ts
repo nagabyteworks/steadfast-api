@@ -257,6 +257,9 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
       }
       const ctx = await load(symbol);
       const rule = store.get(symbol);
+      if (enabled && rule?.mode === "trailing_sl") {
+        throw conflict("Convert the symbol trailing stop-loss to a fixed SL before enabling Lot-wise");
+      }
       if (rule && !["armed", "closed"].includes(rule.status)) throw conflict("Position exit or reconciliation is in progress");
       const slices = openLots(ctx);
       if (!rule && enabled) store.clearMissingConfiguration(account, symbol);

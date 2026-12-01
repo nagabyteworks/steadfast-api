@@ -19,7 +19,7 @@ const bookPosition = { tsym: symbol, exch: "NFO", prd: "M", token: "123", ti: "0
 function dispatch(router: RequestHandler, method, url, body = {}, headers = {}) {
   return new Promise<{ status: number; body: any }>((resolve, reject) => {
     const res = { statusCode: 200, status(n) { this.statusCode = n; return this; }, set() { return this; },
-      json(value) { resolve({ status: this.statusCode, body: value }); } };
+      json(value) { setImmediate(() => resolve({ status: this.statusCode, body: value })); } };
     router({ method, url, body, query: {}, headers } as unknown as Request, res as unknown as Response,
       err => reject(err || Error(`Unhandled ${method} ${url}`)));
   });
@@ -113,6 +113,102 @@ test("entry fill arms 90/89 without the browser; reaching 120 modifies the same 
   assert.equal((await f.request("POST", "/lots/exit", { symbol, all: true })).body.submitted, 2);
   assert.equal(stop.prctyp, "LMT");
   assert.deepEqual(f.writes.map(w => w.action), ["PlaceOrder", "PlaceOrder", "ModifyOrder", "ModifyOrder"]);
+});
+
+test("manual table trailing arms a real SL-LMT and can be disabled and enabled again", async t => {
+  const f = fixture(t);
+  f.positions.push({ ...bookPosition });
+  f.trades.push({ ...bookPosition, norenordno: "ENTRY", flid: "F1", flqty: "150", flprc: "100",
+    fltm: "01-12-2026 09:20:00", trantype: "B" });
+  await f.cycle();
+  const defaults = { stopPoints: 10, targetPoints: 20, trailingStop: false,
+    targetTrailing: true, trailPoints: 5, monitor: "server" };
+  const created = await f.request("POST", `/risk/rules/${symbol}/default`, defaults);
+  assert.equal(created.status, 200);
+  assert.equal(f.writes.at(-1).prctyp, "SL-LMT");
+  assert.equal(f.writes.at(-1).trgprc, "90.00");
+  await f.cycle();
+  assert.equal(f.protection.stops.get(symbol, null).state, "armed");
+  const disabled = await f.request("PATCH", `/risk/rules/${symbol}`, { mode: "static", trailPoints: null });
+  assert.equal(disabled.status, 202);
+  assert.equal(f.writes.at(-1).action, "CancelOrder");
+  await f.cycle();
+  assert.equal(f.protection.stops.get(symbol, null), null);
+  assert.equal(f.store.get(symbol).mode, "static");
+  const enabled = await f.request("PATCH", `/risk/rules/${symbol}`, { mode: "target_trail", trailPoints: 5 });
+  assert.equal(enabled.status, 200);
+  assert.deepEqual([f.writes.at(-1).action, f.writes.at(-1).prctyp], ["PlaceOrder", "SL-LMT"]);
+});
+
+test("separate symbol levels exit protected lots through their existing orders, without duplicate sells", async t => {
+  const f = fixture(t);
+  f.store.setLotWise(session.userid, symbol, true);
+  await f.entry();
+  const [a, b] = f.lots.listBySymbol(session.userid, symbol);
+  const target = { kind: "target", stopPoints: null, targetPoints: 10, trailingStop: false,
+    targetTrailing: false, trailPoints: null, monitor: "server" };
+  const edited = await f.request("POST", `/risk/rules/${symbol}/manual`, target);
+  assert.equal(edited.status, 200);
+  assert.equal(edited.body.targetPrice, 110);
+  assert.equal(f.protection.stops.get(symbol, a.lotId).target, 120);
+  const watched = (await f.internal("GET", "lots")).body.lots;
+  assert.equal(watched.length, 2);
+  assert.deepEqual(watched.map(l => l.targetPrice), [110, 110]);
+  const before = f.writes.length;
+  const fire = lot => f.internal("POST", "lots/trigger", {
+    lotId: lot.tsym, rev: lot.rev, reason: "Target", ltp: 110, quoteAt: Date.now()
+  });
+  assert.equal((await fire(watched[0])).body.handled, true);
+  assert.equal((await fire(watched[0])).body.handled, false);
+  assert.equal((await fire(watched[1])).body.handled, true);
+  assert.deepEqual(f.writes.slice(before).map(w => [w.action, w.prctyp, w.qty]),
+    [["ModifyOrder", "LMT", "75"], ["ModifyOrder", "LMT", "75"]]);
+  assert.notEqual(f.protection.stops.get(symbol, a.lotId).orderId, f.protection.stops.get(symbol, b.lotId).orderId);
+});
+
+test("the first crossing exits only its lot, and a later symbol target exits the remainder", async t => {
+  const f = fixture(t);
+  f.positions.push({ ...bookPosition });
+  f.trades.push({ ...bookPosition, norenordno: "ENTRY", flid: "F1", flqty: "150", flprc: "100",
+    fltm: "01-12-2026 09:20:00", trantype: "B" });
+  assert.equal((await f.request("PUT", `/risk/lot-wise/${symbol}`, { enabled: true })).status, 200);
+  const target = { kind: "target", stopPoints: null, targetPoints: 20, trailingStop: false,
+    targetTrailing: false, trailPoints: null, monitor: "server" };
+  const saved = await f.request("POST", `/risk/rules/${symbol}/manual`, target);
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  assert.equal((await f.request("POST", `/risk/rules/${symbol}/manual`,
+    { ...target, kind: "stop", stopPoints: 10, targetPoints: null })).status, 200);
+  const [a, b] = f.lots.listBySymbol(session.userid, symbol);
+  await f.request("PATCH", `/lots/${a.lotId}/protection`, { target: 110, monitor: "server" });
+  await f.request("PATCH", `/lots/${b.lotId}/protection`, { target: 105, protectionEnabled: false, monitor: "ui" });
+  const watched = (await f.internal("GET", "lots")).body.lots;
+  assert.deepEqual(watched.map(l => [l.slPrice, l.targetPrice]), [[90, 110], [90, 120]]);
+  const fire = (lot, ltp) => f.internal("POST", "lots/trigger", {
+    lotId: lot.tsym, rev: lot.rev, reason: "Target", ltp, quoteAt: Date.now()
+  });
+  assert.equal((await fire(watched[0], 110)).body.handled, true);
+  assert.equal(f.lots.get(session.userid, a.lotId).status, "EXIT_PENDING");
+  assert.equal(f.lots.get(session.userid, b.lotId).status, "OPEN");
+  assert.equal((await fire(watched[0], 110)).body.handled, false);
+  assert.equal((await fire(watched[1], 120)).body.handled, true);
+  assert.deepEqual(f.writes.map(w => [w.action, w.qty]), [["PlaceOrder", "75"], ["PlaceOrder", "75"]]);
+});
+
+test("lot-wise mode requires a fixed symbol SL rather than silently dropping symbol TSL monitoring", async t => {
+  const f = fixture(t);
+  f.positions.push({ ...bookPosition });
+  f.trades.push({ ...bookPosition, norenordno: "ENTRY", flid: "F1", flqty: "150", flprc: "100",
+    fltm: "01-12-2026 09:20:00", trantype: "B" });
+  const settings = { kind: "stop", stopPoints: 10, targetPoints: null, trailingStop: true,
+    targetTrailing: false, trailPoints: null, monitor: "server" };
+  assert.equal((await f.request("POST", `/risk/rules/${symbol}/manual`, settings)).status, 200);
+  const blocked = await f.request("PUT", `/risk/lot-wise/${symbol}`, { enabled: true });
+  assert.equal(blocked.status, 409);
+  assert.match(blocked.body.message, /Convert.*fixed SL/);
+  assert.equal((await f.request("PATCH", `/risk/rules/${symbol}`, { mode: "static" })).status, 200);
+  assert.equal((await f.request("PUT", `/risk/lot-wise/${symbol}`, { enabled: true })).status, 200);
+  assert.equal((await f.request("POST", `/risk/rules/${symbol}/manual`, settings)).status, 400);
+  assert.equal((await f.request("PATCH", `/risk/rules/${symbol}`, { mode: "trailing_sl" })).status, 400);
 });
 
 test("each enabled lot owns its stop; external cancellation restores only that lot's virtual exit", async t => {

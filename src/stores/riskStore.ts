@@ -282,19 +282,20 @@ function createRiskStore(directory) {
         }
         let next = rule;
         if (sameLifecycle && ["armed", "reconciliation_in_progress"].includes(existing?.status) &&
-            existing.side === rule.side && existing.entry === opening.openingPrice) {
+            existing.side === rule.side && existing.entry === opening.openingPrice &&
+            !(this.lotWiseSymbols(account).includes(rule.tsym) && existing.mode === "target_trail")) {
           if (kind === "stop") {
             if (rule.mode === "trailing_sl" && existing.mode === "target_trail") {
               throw Object.assign(new Error("Remove target trailing before using a trailing stop-loss"), { status: 409 });
             }
-            next = { ...existing, slPrice: rule.slPrice, slPoints: rule.slPoints,
+            next = { ...existing, monitor: rule.monitor, slPrice: rule.slPrice, slPoints: rule.slPoints,
               mode: rule.mode === "trailing_sl" ? "trailing_sl" :
                 existing.mode === "target_trail" ? "target_trail" : "static" };
           } else {
             if (rule.mode === "target_trail" && (existing.slPrice === null || existing.mode === "trailing_sl")) {
               throw Object.assign(new Error("Target trailing requires a fixed stop-loss"), { status: 409 });
             }
-            next = { ...existing, targetPrice: rule.targetPrice, trailPoints: rule.trailPoints,
+            next = { ...existing, monitor: rule.monitor, targetPrice: rule.targetPrice, trailPoints: rule.trailPoints,
               mode: rule.mode === "target_trail" ? "target_trail" :
                 existing.mode === "target_trail" ? "static" : existing.mode };
           }

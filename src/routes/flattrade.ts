@@ -255,6 +255,16 @@ const createFlattradeRouter = (
       }
     });
 
+    const monitoredLot = lot => {
+      if (!protection?.lotWise(lot.symbol)) return lot;
+      const saved = riskStore?.get(lot.symbol);
+      const parent = saved?.mode === "target_trail" ? null : saved;
+      const managed = protection.stops.get(lot.symbol, lot.lotId);
+      const own = managed || !lot.protectionEnabled ? { ...lot, stopLoss: null, target: null } : lot;
+      const levels = effectiveLotLevels(own, parent, true);
+      return { ...lot, ...levels, protectionEnabled: lot.protectionEnabled || parent?.status === "armed",
+        monitor: parent?.status === "armed" ? parent.monitor : lot.monitor };
+    };
     const reply = (status, body) => ({ status, body });
     const performLotExitCore = async (lotId, reason, ltp = null, { monitor = null } = {}) => {
       const account = lotAccount();
@@ -262,16 +272,23 @@ const createFlattradeRouter = (
       const sign = lot?.side === "long" ? 1 : -1;
       if (!lot) return reply(404, { message: "Lot not found" });
       if (lot.remainingQuantity <= 0) return reply(409, { message: "Lot is already closed", lot });
-      if (!lot.protectionEnabled && reason !== "Manual exit") {
+      const watched = monitoredLot(lot);
+      if (!watched.protectionEnabled && reason !== "Manual exit") {
         return reply(409, { message: "Lot protection is disabled", lot });
       }
-      if (monitor && lot.monitor !== monitor) {
-        return reply(409, { message: `Lot is monitored by the ${lot.monitor}, not the ${monitor}`, lot });
+      if (monitor && watched.monitor !== monitor) {
+        return reply(409, { message: `Lot is monitored by the ${watched.monitor}, not the ${monitor}`, lot });
       }
       const symbolRule = protection?.lotWise(lot.symbol) ? null : riskStore?.get(lot.symbol);
       const managedStop = protection?.stops.get(lot.symbol, lot.lotId) ?? protection?.stops.get(lot.symbol, null);
       if (managedStop) {
-        if (reason !== "Manual exit") return reply(409, { message: "Only the broker can trigger this stop" });
+        if (reason !== "Manual exit") {
+          const threshold = reason === "Stop-loss" ? watched.stopLoss : watched.target;
+          if (!protection.lotWise(lot.symbol) || threshold == null || !Number.isFinite(ltp) ||
+              (reason === "Stop-loss" ? sign * (ltp - threshold) > 0 : sign * (ltp - threshold) < 0)) {
+            return reply(409, { message: "Only the broker can trigger this stop unless a symbol-level protection crosses first" });
+          }
+        }
         const ctx = await protection.load(lot.symbol);
         const price = await protection.exitPrice(ctx.position);
         const order = ctx.orders.find(o => o.norenordno === managedStop.orderId);
@@ -303,7 +320,7 @@ const createFlattradeRouter = (
         return reply(409, { message: "A position-level exit is already in progress for this symbol", lot });
       }
       if (reason !== "Manual exit") {
-        const levels = effectiveLotLevels(lot, symbolRule);
+        const levels = effectiveLotLevels(watched, symbolRule);
         if ((reason === "Stop-loss" ? levels.stopLoss : levels.target) == null) {
           return reply(409, { message: `The position-level ${reason.toLowerCase()} overrides this lot's`, lot });
         }
@@ -328,8 +345,8 @@ const createFlattradeRouter = (
           });
         }
         const crossed = reason === "Stop-loss"
-          ? lot.stopLoss != null && sign * (price - Number(lot.stopLoss)) <= 0
-          : lot.target != null && sign * (price - Number(lot.target)) >= 0;
+          ? watched.stopLoss != null && sign * (price - Number(watched.stopLoss)) <= 0
+          : watched.target != null && sign * (price - Number(watched.target)) >= 0;
         if (!crossed) return reply(409, { message: "Lot trigger price has not crossed its protection level" });
       }
       if (lot.status === "EXIT_PENDING" || lot.status === "EXIT_PARTIALLY_FILLED" ||
@@ -449,7 +466,9 @@ const createFlattradeRouter = (
     router.get("/risk/internal/lots", internal, (req, res) => {
       const parents = new Map<string, any>((riskStore?.list() ?? []).map((rule) => [rule.tsym, rule]));
       const lots = lotLedger.list(lotAccount())
-        .filter(lot => !protection?.stops.get(lot.symbol, lot.lotId) && !protection?.stops.get(lot.symbol, null))
+        .filter(lot => protection?.lotWise(lot.symbol) ||
+          !protection?.stops.get(lot.symbol, lot.lotId) && !protection?.stops.get(lot.symbol, null))
+        .map(monitoredLot)
         .filter(lot => isLotMonitorable(lot, "server", protection?.lotWise(lot.symbol) ? null : parents.get(lot.symbol)));
       res.set("Cache-Control", "no-store").json({ lots: lots.map(lot => lotMonitorRule(lot,
         protection?.lotWise(lot.symbol) ? null : parents.get(lot.symbol))) });
@@ -465,7 +484,7 @@ const createFlattradeRouter = (
           return res.status(409).json({ message: "Trigger price is stale" });
         }
         const lot = lotLedger.get(lotAccount(), lotId);
-        if (!lot || lotRevision(lot, protection?.lotWise(lot.symbol) ? null : riskStore?.get(lot.symbol)) !== rev) return res.set("Cache-Control", "no-store").json({ handled: false });
+        if (!lot || lotRevision(monitoredLot(lot), protection?.lotWise(lot.symbol) ? null : riskStore?.get(lot.symbol)) !== rev) return res.set("Cache-Control", "no-store").json({ handled: false });
         const result = await performLotExit(lotId, reason, ltp, { monitor: "server" });
         res.status(result.status === 202 ? 200 : result.status)
           .set("Cache-Control", "no-store").json({ handled: result.status === 202, ...result.body });

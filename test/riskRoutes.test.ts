@@ -310,6 +310,31 @@ test("a server trigger sends one exit for the open quantity and never retries", 
   assert.equal(calls.length, 5);
 });
 
+test("a WebSocket trailing crossing exits against its flushed runtime level, not the older persisted stop", async (t) => {
+  const { router, store } = setup(t, { tradingDay: () => "2026-11-26" });
+  seed(store, { mode: "trailing_sl", targetPrice: null });
+  const originalPost = axios.post;
+  t.after(() => { axios.post = originalPost; });
+  let submissions = 0;
+  axios.post = async (url) => {
+    if (url.endsWith("/PositionBook")) return { data: [livePosition] };
+    if (url.endsWith("/TradeBook")) return { data: liveTrades };
+    if (url.endsWith("/OrderBook")) return { data: [] };
+    submissions++;
+    return { data: { stat: "Ok", norenordno: "trailing-exit" } };
+  };
+  const trigger = { tsym: "NIFTYCE", reason: "Stop-loss", ltp: 169, rev: 1, quoteAt: Date.now() };
+  assert.equal((await dispatch(router, "POST", "/internal/trigger", trigger, internal)).status, 409);
+  assert.equal(submissions, 0);
+  assert.equal((await dispatch(router, "POST", "/internal/progress", {
+    tsym: "NIFTYCE", rev: 1, slPrice: 170, targetPrice: null,
+  }, internal)).body.applied, true);
+  assert.equal((await dispatch(router, "POST", "/internal/trigger", trigger, internal)).body.status, "exit_pending");
+  assert.equal(submissions, 1);
+  assert.equal((await dispatch(router, "POST", "/internal/trigger", trigger, internal)).body.handled, false);
+  assert.equal(submissions, 1);
+});
+
 test("a trigger adopts an existing broker exit order instead of submitting another", async (t) => {
   const { router, store } = setup(t, { tradingDay: () => "2026-11-26" });
   seed(store);

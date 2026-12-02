@@ -131,6 +131,45 @@ test("entry fill arms one grouped SL-LMT and server target trailing advances it"
   assert.deepEqual(f.writes.map(w => w.action), ["PlaceOrder", "PlaceOrder", "ModifyOrder", "ModifyOrder"]);
 });
 
+test("manual position exits submit fresh marketable orders and leave existing stops unchanged", async t => {
+  for (const side of ["long", "short"] as const) {
+    await t.test(side, async t => {
+      const f = fixture(t);
+      await f.entry(150, settings, true, side);
+      const stop = { ...f.orders[1] };
+      const result = await f.request("POST", "/exitOrder", {
+        exch: "NFO", tsym: symbol, prd: "M", trantype: side === "long" ? "S" : "B",
+        prctyp: "LMT", prc: "999", ret: "DAY", qty: "150",
+      });
+      assert.equal(result.status, 200);
+      assert.deepEqual(f.orders[1], stop, "the user cancels pending stops manually");
+      assert.deepEqual(f.writes.at(-1).action, "PlaceOrder");
+      assert.deepEqual([f.orders.at(-1).prctyp, f.orders.at(-1).prc, f.orders.at(-1).qty],
+        ["LMT", side === "long" ? "98.00" : "102.00", "150"]);
+      assert.match(f.orders.at(-1).remarks, /^smx/);
+    });
+  }
+});
+
+test("manual exits need no stop but validate current position side, quantity and price", async t => {
+  const f = fixture(t);
+  f.positions.push({ ...bookPosition });
+  const body = { exch: "NFO", tsym: symbol, prd: "M", trantype: "S", prctyp: "LMT",
+    prc: "100", ret: "DAY", qty: "75" };
+  assert.equal((await f.request("POST", "/exitOrder", { ...body, trantype: "B" })).status, 409);
+  assert.equal((await f.request("POST", "/exitOrder", { ...body, qty: "225" })).status, 409);
+  assert.equal((await f.request("POST", "/exitOrder", { ...body, prctyp: "MKT", prc: "0" })).status, 400);
+  f.positions[0].lp = "N/A";
+  assert.equal((await f.request("POST", "/exitOrder", body)).status, 502);
+  assert.equal(f.writes.length, 0);
+  f.positions[0].lp = "100";
+  assert.equal((await f.request("POST", "/exitOrder", body)).status, 200);
+  assert.equal(f.orders[0].qty, "75");
+  f.positions[0].netqty = "0";
+  assert.equal((await f.request("POST", "/exitOrder", body)).status, 409);
+  assert.equal(f.writes.length, 1);
+});
+
 test("lot sync discovers later entry groups without changing an owned stop", async t => {
   const f = fixture(t);
   await f.entry(75);

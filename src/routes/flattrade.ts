@@ -10,7 +10,7 @@ import { parse, isBefore } from "date-fns";
 import { createHash, randomUUID } from "node:crypto";
 import { requireTradingEnabled } from "../middleware/requireTradingEnabled.js";
 import { requireInternalToken } from "../middleware/requireInternalToken.js";
-import { createRiskRouter } from "./risk.js";
+import { createRiskRouter, marketableLimitPrice } from "./risk.js";
 import {
   effectiveLotLevels, isLotExitPending, isLotMonitorable, lotMonitorRule, lotRevision,
   LotDiscoveryError, planLotSync, planMissingProtectedLots,
@@ -884,7 +884,8 @@ const createFlattradeRouter = (
   //===> TRADING API CALLS <===
 
   // ===> Place Flattrade Order
-  router.post("/placeOrder", requireTradingEnabled, requireServerManagedTrading, async (req, res) => {
+  router.post(["/placeOrder", "/exitOrder"], requireTradingEnabled, requireServerManagedTrading, async (req, res) => {
+    const manualExit = req.url.split("?")[0] === "/exitOrder";
     const { usersession: jKey } = getSession(req);
 
     if (!jKey) {
@@ -899,12 +900,15 @@ const createFlattradeRouter = (
     }
 
     let trailSettings;
+    if (manualExit && req.headers["x-steadfast-target-trail"] !== undefined) {
+      return res.status(400).json({ message: "Manual exits do not accept entry protection settings" });
+    }
     if (req.headers["x-steadfast-target-trail"] !== undefined) {
       if (!protection) return res.status(503).json({ message: "Broker target trailing is unavailable" });
       try { trailSettings = entryTrailSettings(req.headers["x-steadfast-target-trail"]); }
       catch (error) { return res.status(400).json({ message: error.message }); }
     }
-    if (restrictedTrading && !trailSettings) {
+    if (restrictedTrading && !manualExit && !trailSettings) {
       return res.status(409).json({ message: "Server target trailing and broker SL-LMT are required for every managed entry" });
     }
     if (restrictedTrading) {
@@ -913,6 +917,9 @@ const createFlattradeRouter = (
       }
       if (!["MKT", "LMT"].includes(jData.prctyp)) {
         return res.status(400).json({ message: "Unsupported server-managed order type" });
+      }
+      if (manualExit && jData.prctyp !== "LMT") {
+        return res.status(400).json({ message: "Flattrade manual exits require a marketable limit order" });
       }
       if (!["NFO", "BFO"].includes(jData.exch)) {
         return res.status(403).json({ message: "Server-managed orders are limited to NSE and BSE index derivatives" });
@@ -949,16 +956,36 @@ const createFlattradeRouter = (
       }
 
       const currentSession = getSession(req);
-      const currentStop = protection?.stops.list(jData.tsym)[0];
-      if (!trailSettings) {
+      const currentStop = !manualExit && protection?.stops.list(jData.tsym)[0];
+      if (manualExit) {
+        try {
+          const positions = (await axios.post("https://piconnect.flattrade.in/PiConnectAPI/PositionBook",
+            `jKey=${jKey}&jData=${JSON.stringify({ uid: currentSession.userid, actid: currentSession.userid })}`,
+            { timeout: 10000, headers: { "Content-Type": "application/x-www-form-urlencoded" } })).data;
+          if (!Array.isArray(positions)) {
+            return res.status(502).json({ message: "Cannot verify the open position; exit was not sent" });
+          }
+          const matching = positions.filter(position =>
+            position.tsym === jData.tsym && position.exch === jData.exch && position.prd === jData.prd);
+          const open = Number(matching[0]?.netqty);
+          if (matching.length !== 1 || !Number.isSafeInteger(open) || open === 0 ||
+              quantity > Math.abs(open) || jData.trantype !== (open > 0 ? "S" : "B")) {
+            return res.status(409).json({ message: "Exit side or quantity no longer matches the open position" });
+          }
+          jData.prc = marketableLimitPrice(matching[0].lp, open > 0);
+        } catch (error) {
+          console.error("Unable to prepare manual Flattrade exit", { code: error.code });
+          return res.status(502).json({ message: "Cannot verify the position or price; exit was not sent" });
+        }
+      } else if (!trailSettings) {
         if (currentStop && jData.trantype === (currentStop.side === "long" ? "B" : "S")) {
           trailSettings = { resizeOnly: true };
         } else {
           return res.status(409).json({ message: "Mandatory server target trailing and SL-LMT settings are required" });
         }
       }
-      if (protection?.isBusy(jData.tsym) || protection?.stops.list(jData.tsym).some(stop =>
-        jData.trantype === (stop.side === "long" ? "S" : "B"))) {
+      if (!manualExit && (protection?.isBusy(jData.tsym) || protection?.stops.list(jData.tsym).some(stop =>
+        jData.trantype === (stop.side === "long" ? "S" : "B")))) {
         return res.status(409).json({ message: "Use the protected position exit; a second exit order was not sent" });
       }
       if (!currentSession.usersession || currentSession.usersession !== jKey) {
@@ -979,6 +1006,7 @@ const createFlattradeRouter = (
       : jData;
     const entryTag = trailSettings ? `ste${randomUUID().replace(/-/g, "").slice(0, 16)}` : null;
     if (entryTag) brokerOrder.remarks = entryTag;
+    if (manualExit) brokerOrder.remarks = `smx${randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const payload = restrictedTrading
       ? `jData=${JSON.stringify(brokerOrder)}&jKey=${jKey}`
       : `jKey=${jKey}&jData=${JSON.stringify(jData)}`;

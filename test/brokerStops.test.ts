@@ -134,6 +134,58 @@ test("commits intent before I/O, never resends an ambiguous placement, rediscove
   assert.equal(attempt, 1);
 });
 
+test("logs ambiguous broker responses without leaking request or response secrets", async t => {
+  const { options } = fixture(t);
+  const lines: string[] = [];
+  const original = console.log;
+  console.log = line => lines.push(String(line));
+  t.after(() => { console.log = original; });
+  const stops = createBrokerStops({ ...options, request: async () => {
+    throw Object.assign(new Error("secret-message"), {
+      code: "ETIMEDOUT",
+      response: { status: 503, data: { stat: "Not_Ok", emsg: "gateway timeout secret-token" } },
+    });
+  } });
+  await assert.rejects(stops.arm(spec), /uncertain/);
+  const entries = lines.map(line => JSON.parse(line));
+  const failure = entries.find(entry => entry.event === "broker_stop_request_failed");
+  assert.equal(failure.errorCode, "ETIMEDOUT");
+  assert.equal(failure.httpStatus, 503);
+  assert.equal(failure.brokerMessageCategory, "timeout");
+  assert.equal(entries.find(entry => entry.event === "broker_stop_response").acknowledgement, "no_response");
+  assert.ok(entries.some(entry => entry.event === "broker_stop_transition" && entry.to === "uncertain"));
+  assert.equal(stops.list()[0].state, "uncertain");
+  assert.doesNotMatch(lines.join(" "), /secret-|mock-account|mock-session/);
+});
+
+test("records why snapshots cannot confirm an uncertain stop without repeating unchanged issues", async t => {
+  const { options } = fixture(t);
+  const stops = createBrokerStops({ ...options, request: async () => { throw new Error("offline"); } });
+  const lines: string[] = [];
+  const original = console.log;
+  console.log = line => lines.push(String(line));
+  t.after(() => { console.log = original; });
+  await assert.rejects(stops.arm(spec), /uncertain/);
+  const pending = stops.get(spec.symbol, null);
+  await stops.observe([]);
+  await stops.observe([]);
+  const invalid = snapshot(pending, { orderId: "original", quantity: 0 });
+  await stops.observe([invalid]);
+  const unconfirmed = snapshot(pending, { orderId: "original", triggerPrice: 91 });
+  await stops.observe([unconfirmed]);
+  const issues = lines.map(line => JSON.parse(line)).filter(entry => entry.event === "broker_stop_observation_issue");
+  assert.deepEqual(issues.map(entry => entry.reason), [
+    "order_not_found", "invalid_order_observation", "stop_terms_unconfirmed",
+  ]);
+  assert.equal(issues[0].candidateCount, 0);
+  assert.equal(issues[1].symbolMatches, true);
+  assert.equal(issues[1].validQuantity, false);
+  assert.equal(issues[2].expectedTrigger, 90);
+  assert.equal(issues[2].observedTrigger, 91);
+  assert.equal(stops.list()[0].state, "uncertain");
+  assert.doesNotMatch(lines.join(" "), /mock-account|mock-session/);
+});
+
 test("definite placement rejection releases ownership; gateway failures do not", async t => {
   const { options } = fixture(t);
   const rejected = createBrokerStops({ ...options, request: async () => ({ stat: "Not_Ok", emsg: "Rejected: invalid quantity" }) });

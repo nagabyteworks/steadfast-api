@@ -11,6 +11,9 @@ import { createTrailingProtection } from "./services/trailingProtection.js";
 import { createPythonBrokerClient } from "./services/pythonBrokerClient.js";
 import { apiDirectory } from "./runtimePaths.js";
 import type { StoredCredentials } from "./types/domain.js";
+import { installOutboundDiagnostics } from "./services/diagnostics.js";
+
+installOutboundDiagnostics();
 
 const storedCredentials: StoredCredentials = {
   flattrade: { usersession: "", userid: "" },

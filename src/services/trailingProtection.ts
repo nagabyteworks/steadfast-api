@@ -4,6 +4,7 @@ import { isLotExitPending, planLotSync } from "../domain/lotSync.js";
 import { asBook, getOrderState } from "./reconciliationService.js";
 import { createBrokerStops, type StopOrderObservation } from "./brokerStops.js";
 import { validateRule } from "../stores/riskStore.js";
+import { diagnostic } from "./diagnostics.js";
 
 const conflict = (message: string) => Object.assign(new Error(message), { status: 409 });
 const rounded = (price: number) => Number(price.toFixed(2));
@@ -102,7 +103,25 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
       throw conflict("A conflicting exit order is active; reconcile before changing protection");
     }
     const lifecycle = JSON.stringify([account, position.exch, position.prd, position.token, opening.openingOrderId, opening.openingFillId]);
-    if (active.some(row => row.lifecycle !== lifecycle)) throw conflict("Broker protection belongs to a different position lifecycle");
+    if (active.some(row => row.lifecycle !== lifecycle)) {
+      for (const row of active.filter(item => item.lifecycle !== lifecycle)) {
+        let prior: unknown;
+        try { prior = JSON.parse(row.lifecycle); } catch { prior = null; }
+        const parts = Array.isArray(prior) && prior.length === 6 ? prior : null;
+        diagnostic("broker_stop_lifecycle_mismatch", {
+          stopId: row.id, symbol, state: row.state, hasOrderId: !!row.orderId,
+          pending: row.pending?.kind ?? null,
+          priorIdentityValid: !!parts,
+          sameAccount: parts ? parts[0] === account : null,
+          sameExchange: parts ? parts[1] === position.exch : null,
+          sameProduct: parts ? parts[2] === position.prd : null,
+          sameInstrument: parts ? parts[3] === position.token : null,
+          sameOpeningOrder: parts ? parts[4] === opening.openingOrderId : null,
+          sameOpeningFill: parts ? parts[5] === opening.openingFillId : null,
+        });
+      }
+      throw conflict("Broker protection belongs to a different position lifecycle");
+    }
     return { position, opening, trades, lifecycle, orders };
   }
   const syncLots = ({ position, trades }) => {

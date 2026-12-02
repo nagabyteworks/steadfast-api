@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import axios from "axios";
+import { diagnostic, errorDetails } from "./diagnostics.js";
 import type { BrokerSession } from "../types/domain.js";
 import {
   createBrokerStopStore, stopError,
@@ -123,6 +124,14 @@ export function createBrokerStops({
 }: BrokerStopsOptions) {
   const store = createBrokerStopStore(db);
   const fresh = new Map<string, { version: number; at: number }>();
+  let transactionTransitions: Record<string, string | number | boolean | null>[] | null = null;
+  const lastObservationIssue = new Map<string, string>();
+  const observationIssue = (row: BrokerStopRow, details: Record<string, string | number | boolean | null>) => {
+    const key = JSON.stringify(details);
+    if (lastObservationIssue.get(row.id) === key) return;
+    lastObservationIssue.set(row.id, key);
+    diagnostic("broker_stop_observation_issue", { stopId: row.id, ...details });
+  };
   const touch = (row: BrokerStopRow, at = Date.now()) => {
     fresh.set(row.id, { version: row.version, at });
     return row;
@@ -154,21 +163,49 @@ export function createBrokerStops({
   }
   function patch(row: BrokerStopRow, changes: Partial<BrokerStopRow>) {
     if (Object.entries(changes).every(([key, value]) => Object.is(row[key], value))) return row;
-    return store.replace(row, changes);
+    const next = store.replace(row, changes);
+    if (next.state !== row.state || next.orderId !== row.orderId || next.pending?.kind !== row.pending?.kind) {
+      const details = {
+        stopId: row.id, from: row.state, to: next.state,
+        pending: next.pending?.kind ?? null, hasOrderId: !!next.orderId, version: next.version,
+      };
+      if (transactionTransitions) transactionTransitions.push(details);
+      else diagnostic("broker_stop_transition", details);
+    }
+    return next;
   }
 
   // The intent is committed before this function. Losing a response, or even
   // crashing between commit and send, must never authorize a second submission.
   async function send(row: BrokerStopRow, action: Action, fields: Record<string, string>, session: BrokerSession, child = false) {
     let response: Record<string, unknown> | null = null;
+    const started = Date.now();
+    diagnostic("broker_stop_request", {
+      stopId: row.id, action, child, state: row.state, quantity: Number(fields.qty) || null,
+      priceType: fields.prctyp === "SL-LMT" || fields.prctyp === "LMT" ? fields.prctyp : null,
+      price: Number(fields.prc) || null, trigger: Number(fields.trgprc) || null,
+    });
     try { response = await request(action, fields, session) as Record<string, unknown>; }
-    catch { /* Transport failures are ambiguous. Do not retry. */ }
-    const current = latest(row);
-    if (!current) return { ...row, state: "released" as const };
+    catch (error) {
+      diagnostic("broker_stop_request_failed", {
+        stopId: row.id, action, child, durationMs: Date.now() - started, ...errorDetails(error),
+      });
+    }
     const id = action === "PlaceOrder" ? response?.norenordno : response?.result ?? response?.norenordno;
     const explicitRejection = response?.stat === "Not_Ok" && text(response.emsg) && !id &&
       /\b(reject(?:ed|ion)?|invalid|denied|insufficient|not allowed|not found|not permitted|not enabled)\b/i.test(response.emsg) &&
       !/\b(timed?\s*out|timeout|network|connection|internal|gateway|unavailable)\b/i.test(response.emsg);
+    diagnostic("broker_stop_response", {
+      stopId: row.id, action, child, durationMs: Date.now() - started,
+      hasOrderId: text(id), explicitRejection,
+      orderId: typeof id === "string" && /^\d{1,32}$/.test(id) ? id : null,
+      acknowledgement: !response ? "no_response" : response.stat !== "Ok" ? "not_ok" :
+        !text(id) ? "missing_or_invalid_id" : action !== "PlaceOrder" && id !== row.orderId ?
+          "order_id_mismatch" : "accepted",
+      ...errorDetails({ response: { data: response } }),
+    });
+    const current = latest(row);
+    if (!current) return { ...row, state: "released" as const };
     if (response?.stat !== "Ok" || !text(id) || (action !== "PlaceOrder" && id !== row.orderId)) {
       if (current.version === row.version) {
         if (explicitRejection && action === "PlaceOrder" && !child) store.release(row);
@@ -207,6 +244,10 @@ export function createBrokerStops({
     const session = sessionFor();
     row.account = session.userid;
     store.insert(row);
+    diagnostic("broker_stop_intent", {
+      stopId: row.id, symbol: row.symbol, exchange: row.exchange, product: row.product,
+      tag: row.remarks, quantity: row.quantity, trigger: row.trigger, target: row.target, step: row.step,
+    });
     return send(row, "PlaceOrder", orderFields(row, true, row.quantity, stopLimit(row), row.trigger), session);
   }
 
@@ -274,32 +315,41 @@ export function createBrokerStops({
 
   function deliver(row: BrokerStopRow, handler: TerminalHandler | undefined) {
     if (!handler) return row;
-    return store.transaction(() => {
-      const current = latest(row);
-      if (!current || current.version !== row.version) return current;
-      const callback = (order: StopTerminal) => {
-        const result: unknown = handler(row, order);
-        if (result === false || (result && typeof (result as PromiseLike<void>).then === "function")) {
-          throw stopError(409, "A synchronous, successful terminal callback is required");
+    const transitions: Record<string, string | number | boolean | null>[] = [];
+    transactionTransitions = transitions;
+    try {
+      const result = store.transaction(() => {
+        const current = latest(row);
+        if (!current || current.version !== row.version) return current;
+        const callback = (order: StopTerminal) => {
+          const result: unknown = handler(row, order);
+          if (result === false || (result && typeof (result as PromiseLike<void>).then === "function")) {
+            throw stopError(409, "A synchronous, successful terminal callback is required");
+          }
+        };
+        if (row.partial?.terminal) {
+          const { terminal, ...leg } = row.partial;
+          callback(terminal);
+          const uncoveredQuantity = leg.quantity - terminal.filledQuantity;
+          row = uncoveredQuantity && !row.terminal ? patch(row, {
+            state: "uncertain", partial: { ...leg, stage: "blocked", uncoveredQuantity },
+            message: `Partial exit ${terminal.status}: ${uncoveredQuantity} not covered by the remaining broker stop; verify Flattrade`,
+          }) : patch(row, { partial: null });
         }
-      };
-      if (row.partial?.terminal) {
-        const { terminal, ...leg } = row.partial;
-        callback(terminal);
-        const uncoveredQuantity = leg.quantity - terminal.filledQuantity;
-        row = uncoveredQuantity && !row.terminal ? patch(row, {
-          state: "uncertain", partial: { ...leg, stage: "blocked", uncoveredQuantity },
-          message: `Partial exit ${terminal.status}: ${uncoveredQuantity} not covered by the remaining broker stop; verify Flattrade`,
-        }) : patch(row, { partial: null });
-      }
-      if (row.terminal && !row.partial) {
-        callback(row.terminal);
-        fresh.delete(row.id);
-        store.release(row);
-        return null;
-      }
-      return row;
-    });
+        if (row.terminal && !row.partial) {
+          callback(row.terminal);
+          fresh.delete(row.id);
+          lastObservationIssue.delete(row.id);
+          store.release(row);
+          return null;
+        }
+        return row;
+      });
+      for (const details of transitions) diagnostic("broker_stop_transition", details);
+      return result;
+    } finally {
+      transactionTransitions = null;
+    }
   }
 
   async function reconcile(ref: BrokerStopRow, orders: StopOrderObservation[], handler: TerminalHandler | undefined,
@@ -312,7 +362,13 @@ export function createBrokerStops({
       row = deliver(row, handler);
       if (!row) return;
     }
-    if (Date.now() - snapshotStartedAt > FRESH_MS || snapshotStartedAt < (row.pending?.since ?? 0)) return;
+    if (Date.now() - snapshotStartedAt > FRESH_MS || snapshotStartedAt < (row.pending?.since ?? 0)) {
+      observationIssue(row, {
+        reason: snapshotStartedAt < (row.pending?.since ?? 0) ? "snapshot_predates_intent" : "snapshot_stale",
+        state: row.state, pending: row.pending?.kind ?? null,
+      });
+      return;
+    }
     const child = row.partial && !row.partial.terminal && ["placing", "open"].includes(row.partial.stage)
       ? findOrder(row, orders, true) : null;
     if (child && child.orderId !== row.orderId && row.partial.quantity === child.quantity) {
@@ -329,6 +385,22 @@ export function createBrokerStops({
     const order = findOrder(row, orders);
     if (!order) {
       fresh.delete(row.id);
+      const candidates = orders.filter(item => row.orderId ? item.orderId === row.orderId : item.remarks === row.remarks);
+      const candidate = candidates.length === 1 ? candidates[0] : null;
+      observationIssue(row, {
+        reason: candidates.length === 0 ? "order_not_found" :
+          candidates.length > 1 ? "multiple_order_matches" : "invalid_order_observation",
+        state: row.state, pending: row.pending?.kind ?? null, partialStage: row.partial?.stage ?? null,
+        hasOrderId: !!row.orderId, candidateCount: candidates.length, snapshotOrderCount: orders.length,
+        symbolMatches: candidate ? candidate.tsym === row.symbol : null,
+        exchangeMatches: candidate ? candidate.exch === row.exchange : null,
+        productMatches: candidate ? candidate.prd === row.product : null,
+        sideMatches: candidate ? candidate.side === (row.side === "long" ? "S" : "B") : null,
+        validQuantity: candidate ? Number.isSafeInteger(candidate.quantity) && candidate.quantity > 0 : null,
+        validFill: candidate ? Number.isSafeInteger(candidate.filledQuantity) && candidate.filledQuantity >= 0 &&
+          candidate.filledQuantity <= candidate.quantity : null,
+        hasStatus: candidate ? text(candidate.status) : null,
+      });
       // A missing snapshot during submission is not a rejection (and must not
       // change the CAS version while waiting for the definitive HTTP result).
       if (!row.pending && !row.partial) patch(row, { state: "uncertain", message: "Broker order missing or ambiguous" });
@@ -336,11 +408,21 @@ export function createBrokerStops({
     }
     if (order.filledQuantity < row.filledQuantity) {
       fresh.delete(row.id);
+      observationIssue(row, {
+        reason: "regressive_fill", state: row.state,
+        previousFilled: row.filledQuantity, observedFilled: order.filledQuantity,
+      });
       patch(row, { state: "uncertain", message: "Regressive broker fill snapshot; verify Flattrade" });
       return;
     }
     if (row.orderId === null) {
-      if (row.quantity !== order.quantity) return;
+      if (row.quantity !== order.quantity) {
+        observationIssue(row, {
+          reason: "unbound_quantity_mismatch", state: row.state,
+          expectedQuantity: row.quantity, observedQuantity: order.quantity,
+        });
+        return;
+      }
       row = patch(row, { orderId: order.orderId });
     }
     const status = statusOf(order);
@@ -370,6 +452,23 @@ export function createBrokerStops({
     }
     const desired = { ...row, ...pending?.edit };
     const confirmed = matchesTerms(order, desired, "SL-LMT", stopLimit(desired));
+    if (!confirmed) {
+      const numberOrNull = (value: unknown) => {
+        const n = typeof value === "number" || typeof value === "string" && value.trim() !== "" ? Number(value) : NaN;
+        return Number.isFinite(n) ? n : null;
+      };
+      observationIssue(row, {
+        reason: "stop_terms_unconfirmed", state: row.state, pending: pending?.kind ?? null,
+        status: [...finalStates, ...workingStates, "TRIGGER_PENDING"].includes(status) ? status : "OTHER",
+        expectedQuantity: desired.quantity, observedQuantity: order.quantity,
+        expectedTrigger: desired.trigger, observedTrigger: numberOrNull(order.triggerPrice),
+        expectedLimit: stopLimit(desired), observedLimit: numberOrNull(order.price),
+        priceType: ["SL-LMT", "LMT", "MKT", "SL-MKT"].includes(order.priceType) ? order.priceType : "OTHER",
+        filledQuantity: order.filledQuantity,
+      });
+    } else {
+      lastObservationIssue.delete(row.id);
+    }
     if (!row.activated && status === "TRIGGER_PENDING" && !order.filledQuantity &&
         confirmed) {
       if (pending?.kind === "reduce" && row.partial?.stage === "reducing") {

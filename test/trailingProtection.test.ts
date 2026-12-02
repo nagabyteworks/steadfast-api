@@ -185,6 +185,33 @@ test("an order disappearing from the broker book becomes uncertain rather than d
   assert.equal(f.writes.length, writes);
 });
 
+test("logs the retained stop identity when a reopened position has a different lifecycle", async t => {
+  const f = fixture(t);
+  await f.entry();
+  const old = f.protection.stops.list(symbol)[0];
+  Object.assign(f.positions[0], { daybuyqty: "300", daysellqty: "150" });
+  f.trades.push(
+    { ...bookPosition, norenordno: "EXIT", flid: "F2", flqty: "150", flprc: "105",
+      fltm: "01-12-2026 09:21:00", trantype: "S" },
+    { ...bookPosition, norenordno: "NEW", flid: "F3", flqty: "150", flprc: "100",
+      fltm: "01-12-2026 09:22:00", trantype: "B" },
+  );
+  const lines: string[] = [];
+  const original = console.log;
+  console.log = line => lines.push(String(line));
+  t.after(() => { console.log = original; });
+  await assert.rejects(f.protection.load(symbol), /different position lifecycle/);
+  const event = lines.map(line => JSON.parse(line)).find(item => item.event === "broker_stop_lifecycle_mismatch");
+  assert.equal(event.stopId, old.id);
+  assert.equal(event.state, "armed");
+  assert.equal(event.hasOrderId, true);
+  assert.equal(event.priorIdentityValid, true);
+  assert.equal(event.sameInstrument, true);
+  assert.equal(event.sameOpeningOrder, false);
+  assert.equal(event.sameOpeningFill, false);
+  assert.doesNotMatch(lines.join(" "), /mock-session|usersession/);
+});
+
 test("broker stops and lot-wise protection cannot be disabled", async t => {
   const f = fixture(t);
   assert.throws(() => f.store.setBrokerStopsEnabled(session.userid, symbol, false), /cannot be disabled/);

@@ -14,6 +14,7 @@ import { createReconciliationService } from "./services/reconciliationService.js
 import { createRiskChangeNotifier } from "./services/riskChangeNotifier.js";
 import type { StoredCredentials } from "./types/domain.js";
 import type { TrailingProtection } from "./services/trailingProtection.js";
+import { requestDiagnostics } from "./services/diagnostics.js";
 
 interface AppOptions {
   storedCredentials: StoredCredentials;
@@ -38,6 +39,7 @@ function createApp({
   const brokerSelection = { current: "" };
   const notifyRiskChanged = createRiskChangeNotifier(sendToPythonServer);
 
+  app.use(requestDiagnostics);
   if (!config.internalToken) {
     console.warn("WebSocket credential access is unprotected in development; keep the API private.");
   }

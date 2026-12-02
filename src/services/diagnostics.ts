@@ -15,6 +15,22 @@ const networkCodes = new Set([
   "EAI_AGAIN", "ERR_NETWORK", "ERR_BAD_REQUEST", "ERR_BAD_RESPONSE",
 ]);
 
+const safeBrokerWords = new Set([
+  "a", "account", "actid", "allowed", "amount", "and", "api", "band", "be", "below", "broker",
+  "buy", "cannot", "check", "contract", "denied", "disabled", "distance", "enabled", "exchange",
+  "exch", "expired", "field", "for", "fund", "funds", "greater", "in", "input", "insufficient",
+  "instrument", "invalid", "is", "key", "less", "limit", "lmt", "lot", "margin", "missing",
+  "must", "not", "of", "or", "order", "permitted", "prc", "prctyp", "prd", "price", "product",
+  "qty", "quantity", "rejected", "required", "sell", "session", "size", "sl", "stop", "symbol",
+  "than", "the", "tick", "to", "trading", "trigger", "trgprc", "tsym", "type", "uid", "value",
+]);
+
+function safeBrokerMessage(message: string): string | null {
+  if (!message || message.length > 500 || !/^[a-zA-Z _.,:;/-]+$/.test(message)) return null;
+  const words = message.match(/[a-zA-Z]+/g);
+  return words?.length && words.every(word => safeBrokerWords.has(word.toLowerCase())) ? message : null;
+}
+
 export function errorDetails(error: unknown): Details {
   const value = error && typeof error === "object" ? error as {
     code?: unknown; response?: { status?: unknown; data?: unknown };
@@ -44,6 +60,7 @@ export function errorDetails(error: unknown): Details {
     brokerStatus: body.stat === "Ok" || body.stat === "Not_Ok" ? body.stat : null,
     brokerMessageCategory: category,
     brokerMessageSubject: reason,
+    brokerMessage: safeBrokerMessage(message),
   };
 }
 

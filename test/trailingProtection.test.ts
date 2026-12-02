@@ -17,6 +17,14 @@ const settings = { stopPoints: 10, targetPoints: 20, trailPoints: 10, monitor: "
   trailingStop: false, targetTrailing: true };
 const bookPosition = { tsym: symbol, exch: "NFO", prd: "M", token: "123", ti: "0.05", netqty: "150",
   ls: "75", daybuyqty: "150", daysellqty: "0", cfbuyqty: "0", cfsellqty: "0", lp: "100" };
+function depthQuote() {
+  const parts = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kolkata", day: "2-digit", month: "2-digit",
+    year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }).formatToParts(new Date());
+  const part = (type: Intl.DateTimeFormatPartTypes) => parts.find(item => item.type === type)?.value;
+  return { stat: "Ok", exch: "NFO", tsym: symbol, token: "123", ti: "0.05",
+    bp1: "99.95", bq1: "100", sp1: "100.05", sq1: "100", lc: "50", uc: "150",
+    request_time: `${part("hour")}:${part("minute")}:${part("second")} ${part("day")}-${part("month")}-${part("year")}` };
+}
 function dispatch(router: RequestHandler, method, url, body = {}, headers = {}) {
   return new Promise<{ status: number; body: any }>((resolve, reject) => {
     const res = { statusCode: 200, status(n) { this.statusCode = n; return this; }, set() { return this; },
@@ -83,20 +91,22 @@ function fixture(t) {
     { "x-steadfast-internal-token": "internal" });
   const entry = async (quantity = 150, protectionSettings: {
     stopPoints: number; targetPoints: number | null; trailPoints: number | null; monitor: string; targetTrailing?: boolean;
-  } = settings, metadata = true) => {
-    const submitted = await request("POST", "/placeOrder", { exch: "NFO", tsym: symbol, prd: "M", trantype: "B",
+  } = settings, metadata = true, side: "long" | "short" = "long") => {
+    const submitted = await request("POST", "/placeOrder", { exch: "NFO", tsym: symbol, prd: "M", trantype: side === "long" ? "B" : "S",
       prctyp: "LMT", prc: "100", ret: "DAY", qty: String(quantity) }, { "x-steadfast-target-trail": JSON.stringify(protectionSettings) });
     assert.equal(submitted.status, 200);
     assert.equal(writes.length, 1, "do not protect an unfilled entry");
-    positions.push({ ...bookPosition, netqty: String(quantity), daybuyqty: String(quantity),
+    positions.push({ ...bookPosition, netqty: String(side === "long" ? quantity : -quantity),
+      daybuyqty: side === "long" ? String(quantity) : "0", daysellqty: side === "short" ? String(quantity) : "0",
       ...(!metadata && { ls: undefined, ti: undefined }) });
     Object.assign(orders[0], { status: "COMPLETE", fillshares: String(quantity) });
     trades.push({ ...bookPosition, norenordno: "1", flid: "F1", flqty: String(quantity), flprc: "100",
-      fltm: "01-12-2026 09:20:00", trantype: "B" });
+      fltm: "01-12-2026 09:20:00", trantype: side === "long" ? "B" : "S" });
     await scheduler.runOnce();
     await scheduler.runOnce();
   };
-  return { request, internal, entry, cycle: () => scheduler.runOnce(), writes, orders, positions, trades, store, lots, protection };
+  return { request, internal, entry, cycle: () => scheduler.runOnce(), status: () => scheduler.getStatus(),
+    writes, orders, positions, trades, store, lots, protection };
 }
 
 test("entry fill arms one grouped SL-LMT and server target trailing advances it", async t => {
@@ -167,9 +177,177 @@ test("a rejected broker order never becomes confirmed and is not resubmitted by 
   assert.equal(f.protection.stops.list(symbol).length, 0);
   assert.equal(f.store.get(symbol).status, "reconciliation_required");
   const snapshot = await f.request("GET", "/risk/rules");
-  assert.match(snapshot.body.reconciliation[0].message, /rejected.*insufficient margin/);
+  assert.match(snapshot.body.reconciliation[0].message, /rejected.*Order rejected: insufficient margin/);
   await f.cycle();
   assert.equal(f.orders.length, 1, "never retry an unconfirmed protection batch automatically");
+});
+
+test("an HTTP 400 broker rejection is surfaced and not resubmitted after reconciliation", async t => {
+  const f = fixture(t);
+  const original = axios.post;
+  let attempts = 0;
+  axios.post = async (url, payload, ...rest) => {
+    const data = JSON.parse(new URLSearchParams(payload).get("jData"));
+    if (url.endsWith("/PlaceOrder") && data.prctyp === "SL-LMT") {
+      attempts++;
+      throw Object.assign(new Error("request failed"), {
+        isAxiosError: true, code: "ERR_BAD_REQUEST",
+        response: { status: 400, data: { stat: "Not_Ok", emsg: "Invalid input" } },
+      });
+    }
+    return original(url, payload, ...rest);
+  };
+  await f.entry();
+  assert.equal(f.protection.stops.list(symbol).length, 0);
+  const snapshot = await f.request("GET", "/risk/rules");
+  assert.match(snapshot.body.reconciliation[0].message, /rejected.*Invalid input/);
+  await f.cycle();
+  assert.equal(attempts, 1);
+});
+
+test("a definitely rejected stop permits one tracked emergency exit at fresh bid, reconciled through fills", async t => {
+  const f = fixture(t);
+  const original = axios.post;
+  axios.post = async (url, payload, ...rest) => {
+    const data = JSON.parse(new URLSearchParams(payload).get("jData"));
+    if (url.endsWith("/PlaceOrder") && data.prctyp === "SL-LMT") {
+      return { data: { stat: "Not_Ok", emsg: "Invalid input" } };
+    }
+    if (url.endsWith("/GetQuotes")) {
+      return { data: depthQuote() };
+    }
+    return original(url, payload, ...rest);
+  };
+  await f.entry();
+  const results = await Promise.all([
+    f.request("POST", "/lots/exit", { symbol, all: true }),
+    f.request("POST", "/lots/exit", { symbol, all: true }),
+  ]);
+  assert.deepEqual(results.map(result => result.status).sort(), [202, 409]);
+  assert.deepEqual([f.orders[1].prctyp, f.orders[1].trantype, f.orders[1].qty, f.orders[1].prc],
+    ["LMT", "S", "150", "99.95"]);
+  assert.equal((await f.request("POST", "/lots/exit", { symbol, all: true })).status, 409);
+  assert.equal(f.orders.length, 2);
+  await f.cycle();
+  f.store.remove(symbol);
+  f.store.clearReconciliationForSymbol(session.userid, symbol);
+  await f.cycle();
+  assert.equal(f.status().positions[symbol], "EXITING");
+  Object.assign(f.orders[1], { status: "OPEN", fillshares: "75", prc: "99.90" });
+  Object.assign(f.positions[0], { netqty: "75", daysellqty: "75" });
+  f.trades.push({ ...bookPosition, norenordno: "2", flid: "F2", flqty: "75", flprc: "99.95",
+    fltm: "01-12-2026 09:21:00", trantype: "S" });
+  await f.cycle();
+  assert.equal(f.lots.list(session.userid).reduce((sum, item) => sum + item.remainingQuantity, 0), 150,
+    "mismatched order terms must not change the lot ledger");
+  assert.equal(f.protection.stops.list(symbol)[0].state, "uncertain");
+  assert.equal(f.status().positions[symbol], "ACTION REQUIRED");
+  f.orders[1].prc = "99.95";
+  await f.cycle();
+  assert.equal(f.protection.stops.list(symbol)[0].state, "exiting");
+  assert.equal(f.status().positions[symbol], "EXITING");
+  assert.equal(f.lots.list(session.userid).reduce((sum, item) => sum + item.remainingQuantity, 0), 75);
+  Object.assign(f.orders[1], { status: "COMPLETE", fillshares: "150" });
+  Object.assign(f.positions[0], { netqty: "0", daysellqty: "150" });
+  f.trades.push({ ...bookPosition, norenordno: "2", flid: "F3", flqty: "75", flprc: "99.95",
+    fltm: "01-12-2026 09:22:00", trantype: "S" });
+  await f.cycle();
+  assert.equal(f.lots.list(session.userid).reduce((sum, item) => sum + item.remainingQuantity, 0), 0);
+  assert.equal(f.protection.stops.list(symbol).length, 0);
+});
+
+test("rejected protection cannot trigger an emergency exit on invalid broker depth", async t => {
+  const f = fixture(t);
+  const original = axios.post;
+  let quote = depthQuote();
+  axios.post = async (url, payload, ...rest) => {
+    const data = JSON.parse(new URLSearchParams(payload).get("jData"));
+    if (url.endsWith("/PlaceOrder") && data.prctyp === "SL-LMT") {
+      return { data: { stat: "Not_Ok", emsg: "Invalid input" } };
+    }
+    if (url.endsWith("/GetQuotes")) {
+      return { data: quote };
+    }
+    return original(url, payload, ...rest);
+  };
+  await f.entry();
+  for (const change of [
+    { request_time: "09:00:00 01-01-2020" }, { bp1: "99.94" }, { bq1: "0" },
+    { uc: "90" }, { token: "different" }, { ti: "0.1" },
+  ]) {
+    quote = { ...depthQuote(), ...change };
+    const result = await f.request("POST", "/lots/exit", { symbol, all: true });
+    assert.equal(result.status, 409);
+    assert.match(result.body.message, /fresh matching broker depth/);
+  }
+  f.orders.push({ ...f.orders[0], norenordno: "other", status: "OPEN", fillshares: "0" });
+  const conflict = await f.request("POST", "/lots/exit", { symbol, all: true });
+  assert.equal(conflict.status, 409);
+  assert.match(conflict.body.message, /active or unknown broker order/);
+  assert.equal(f.writes.length, 1);
+});
+
+test("a rejected short stop permits an emergency buy at the verified ask", async t => {
+  const f = fixture(t);
+  const original = axios.post;
+  axios.post = async (url, payload, ...rest) => {
+    const data = JSON.parse(new URLSearchParams(payload).get("jData"));
+    if (url.endsWith("/PlaceOrder") && data.prctyp === "SL-LMT") {
+      return { data: { stat: "Not_Ok", emsg: "Invalid input" } };
+    }
+    if (url.endsWith("/GetQuotes")) return { data: depthQuote() };
+    return original(url, payload, ...rest);
+  };
+  await f.entry(150, settings, true, "short");
+  assert.equal((await f.request("POST", "/lots/exit", { symbol, all: true })).status, 202);
+  assert.deepEqual([f.orders[1].prctyp, f.orders[1].trantype, f.orders[1].prc], ["LMT", "B", "100.05"]);
+});
+
+test("an unattributed broker exit fill blocks an emergency exit", async t => {
+  const f = fixture(t);
+  const original = axios.post;
+  axios.post = async (url, payload, ...rest) => {
+    const data = JSON.parse(new URLSearchParams(payload).get("jData"));
+    if (url.endsWith("/PlaceOrder") && data.prctyp === "SL-LMT") {
+      return { data: { stat: "Not_Ok", emsg: "Invalid input" } };
+    }
+    return original(url, payload, ...rest);
+  };
+  await f.entry();
+  const [lot] = f.lots.list(session.userid);
+  f.lots.updateExitFill(session.userid, lot.lotId, 75, 99, "OPEN", "External fill");
+  Object.assign(f.positions[0], { netqty: "75", daysellqty: "75" });
+  f.orders.push({ ...f.orders[0], norenordno: "external", status: "COMPLETE", trantype: "S", qty: "75", fillshares: "75" });
+  f.trades.push({ ...bookPosition, norenordno: "external", flid: "F2", flqty: "75", flprc: "99",
+    fltm: "01-12-2026 09:21:00", trantype: "S" });
+  const result = await f.request("POST", "/lots/exit", { symbol, all: true });
+  assert.equal(result.status, 409);
+  assert.match(result.body.message, /cannot be attributed/);
+  assert.equal(f.writes.length, 1);
+});
+
+test("after a confirmed partial cancellation, a new emergency exit covers only the remaining quantity", async t => {
+  const f = fixture(t);
+  const original = axios.post;
+  axios.post = async (url, payload, ...rest) => {
+    const data = JSON.parse(new URLSearchParams(payload).get("jData"));
+    if (url.endsWith("/PlaceOrder") && data.prctyp === "SL-LMT") {
+      return { data: { stat: "Not_Ok", emsg: "Invalid input" } };
+    }
+    if (url.endsWith("/GetQuotes")) return { data: depthQuote() };
+    return original(url, payload, ...rest);
+  };
+  await f.entry();
+  assert.equal((await f.request("POST", "/lots/exit", { symbol, all: true })).status, 202);
+  await f.cycle();
+  Object.assign(f.orders[1], { status: "CANCELED", fillshares: "75" });
+  Object.assign(f.positions[0], { netqty: "75", daysellqty: "75" });
+  f.trades.push({ ...bookPosition, norenordno: "2", flid: "F2", flqty: "75", flprc: "99.95",
+    fltm: "01-12-2026 09:21:00", trantype: "S" });
+  await f.cycle();
+  assert.equal(f.protection.stops.list(symbol).length, 0);
+  assert.equal((await f.request("POST", "/lots/exit", { symbol, all: true })).status, 202);
+  assert.equal(f.orders[2].qty, "75");
 });
 
 test("an order disappearing from the broker book becomes uncertain rather than displaying protection or resubmitting", async t => {

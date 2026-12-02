@@ -159,8 +159,8 @@ const createRiskRouter = ({ store, getSession, internalToken, reconciliationServ
       }
       return noStore(res).json({
         rules: store.list(),
-        brokerStops: (protection?.stops.list() ?? []).map(({ symbol, lotId, groupId, trigger, target, step, state, orderId, message }) =>
-          ({ symbol, lotId, groupId, trigger, target, step, state, orderId, message })),
+        brokerStops: (protection?.stops.list() ?? []).map(({ symbol, lotId, groupId, trigger, target, step, state, orderId, message, kind }) =>
+          ({ symbol, lotId, groupId, trigger, target, step, state, orderId, message, ...(kind && { kind }) })),
         lotWiseSymbols: protection ? store.lotWiseSymbols(protection.account) : [],
         brokerStopsDisabledSymbols: protection ? store.brokerStopsDisabledSymbols(protection.account) : [],
         reconciliation: store.listReconciliation(session?.userid || null),

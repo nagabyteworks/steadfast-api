@@ -1,7 +1,7 @@
 import axios from "axios";
 import { reconstructOpeningFill } from "../domain/positionLifecycle.js";
 import { isLotExitPending, planLotSync } from "../domain/lotSync.js";
-import { asBook, getOrderState } from "./reconciliationService.js";
+import { aggregateFills, asBook, getOrderState, orderFillMismatch } from "./reconciliationService.js";
 import { createBrokerStops, type StopOrderObservation } from "./brokerStops.js";
 import { validateRule } from "../stores/riskStore.js";
 import { diagnostic } from "./diagnostics.js";
@@ -151,6 +151,73 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
   const groupIdFor = (lot: ManagedLot) => lot.entryOrderId || `legacy:${lot.lotId}`;
   const groupMembers = (lot: ManagedLot): ManagedLot[] => (lots.listBySymbol(account, lot.symbol) as ManagedLot[])
     .filter(item => item.remainingQuantity > 0 && groupIdFor(item) === groupIdFor(lot));
+  async function emergencyExit(lot: ManagedLot) {
+    const started = Date.now();
+    const ctx = await load(lot.symbol);
+    const ids = ctx.orders.map(order => order.norenordno);
+    const fills = aggregateFills(ctx.trades);
+    if (ids.some(id => typeof id !== "string" || !id) || new Set(ids).size !== ids.length ||
+        orderFillMismatch(ctx.orders, fills)) {
+      throw conflict("Broker order and trade snapshots disagree; emergency exit not sent");
+    }
+    if (stops.list(lot.symbol).length || store.getExitOrderId(account, lot.symbol) ||
+        lots.listBySymbol(account, lot.symbol).some(item => item.executionIntentId || isLotExitPending(item))) {
+      throw conflict("Another protection or exit is outstanding; reconcile before an emergency exit");
+    }
+    if (ctx.orders.some(order => order.tsym === lot.symbol && order.exch === ctx.position.exch &&
+        order.prd === ctx.position.prd && getOrderState(order) !== "final")) {
+      throw conflict("An active or unknown broker order prevents an emergency exit");
+    }
+    const rule = store.get(lot.symbol);
+    if (rule && (["triggered", "exit_pending", "exit_partially_filled", "reconciliation_in_progress"].includes(rule.status) ||
+        /prior status=(triggered|exit_pending|exit_partially_filled)/i.test(rule.message || ""))) {
+      throw conflict("An earlier exit may still be outstanding; reconcile before an emergency exit");
+    }
+    const ledger = lots.listBySymbol(account, lot.symbol);
+    if (ledger.filter(item => item.remainingQuantity > 0).some(item =>
+      item.legacy || item.exchange !== ctx.position.exch || item.productType !== ctx.position.prd ||
+      item.side !== ctx.opening.side) ||
+        ledger.reduce((sum, item) => sum + item.remainingQuantity, 0) !== ctx.opening.quantity) {
+      throw conflict("Lot quantities do not match the verified broker position; reconcile before an emergency exit");
+    }
+    const recordedExits = new Set<string>(ledger.flatMap(item => item.exitOrderIds));
+    if (ctx.trades.some(trade => trade.tsym === lot.symbol && trade.exch === ctx.position.exch &&
+        trade.prd === ctx.position.prd && trade.trantype === (ctx.opening.side === "long" ? "S" : "B") &&
+        (!recordedExits.has(trade.norenordno) ||
+          !lots.hasProtectiveFill(account, trade.norenordno, fills.get(trade.norenordno)?.quantity ?? 0)))) {
+      throw conflict("An exit fill cannot be attributed to a lot group; reconcile before an emergency exit");
+    }
+    const verified = openLots(ctx);
+    const selected = verified.find(item => item.lotId === lot.lotId);
+    if (!selected || selected.side !== ctx.opening.side) throw conflict("Lot does not match the verified broker position");
+    const members = verified.filter(item => groupIdFor(item) === groupIdFor(selected));
+    const quantity = members.reduce((sum, item) => sum + item.remainingQuantity, 0);
+    const rejected = members.map(item => stops.rejected(lot.symbol, item.lotId))
+      .find(row => row?.groupId === groupIdFor(selected));
+    if (!rejected || rejected.lifecycle !== ctx.lifecycle || rejected.account !== account ||
+        rejected.quantity < quantity || rejected.tick !== Number(ctx.position.ti)) {
+      throw conflict("No definite protection rejection for this position lifecycle and lot group");
+    }
+    const quote = await brokerRead("GetQuotes", { exch: ctx.position.exch, token: ctx.position.token });
+    const stamp = typeof quote?.request_time === "string" &&
+      /^(\d{2}):(\d{2}):(\d{2}) (\d{2})-(\d{2})-(\d{4})$/.exec(quote.request_time);
+    const quoteAt = stamp ? Date.parse(`${stamp[6]}-${stamp[5]}-${stamp[4]}T${stamp[1]}:${stamp[2]}:${stamp[3]}+05:30`) : NaN;
+    const price = Number(selected.side === "long" ? quote?.bp1 : quote?.sp1);
+    const depth = Number(selected.side === "long" ? quote?.bq1 : quote?.sq1);
+    const lower = Number(quote?.lc);
+    const upper = Number(quote?.uc);
+    const ticks = price / rejected.tick;
+    if (quote?.stat !== "Ok" || quote.exch !== ctx.position.exch || quote.tsym !== lot.symbol ||
+        String(quote.token) !== String(ctx.position.token) || Number(quote.ti) !== rejected.tick ||
+        Date.now() - started > 5_000 ||
+        !Number.isFinite(quoteAt) || quoteAt < started - 5_000 || quoteAt > Date.now() + 1_000 ||
+        !Number.isFinite(depth) || depth <= 0 || !Number.isFinite(price) || price <= 0 ||
+        !Number.isFinite(lower) || !Number.isFinite(upper) || lower <= 0 || upper < lower ||
+        price < lower || price > upper || Math.abs(ticks - Math.round(ticks)) > 1e-8) {
+      throw conflict("A fresh matching broker depth quote and valid tick-aligned price bands are required for an emergency exit");
+    }
+    return stops.emergencyExit({ ...rejected, quantity }, price);
+  }
   const groups = (items: ManagedLot[]): LotGroup[] => {
     const anchors = new Map<string, ManagedLot>();
     for (const item of items) anchors.set(groupIdFor(item), item);
@@ -241,7 +308,7 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
     }
   }
   return {
-    stops, exclusive, lotWise, load, configureRule, account, brokerEnabled,
+    stops, exclusive, lotWise, load, configureRule, account, brokerEnabled, emergencyExit,
     stopForLot,
     async setTrigger(symbol: string, trigger: number) {
       const ctx = await load(symbol);
@@ -317,7 +384,7 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
         return total + Math.max(0, remaining);
       }, 0);
       if (covered > ctx.opening.quantity) throw conflict("Protective order quantity exceeds the open position");
-      if (Number(position.ls) > 0) syncLots(ctx);
+      if (Number(position.ls) > 0 && !rows.some(row => row.kind === "emergency_exit")) syncLots(ctx);
       for (const row of rows) verifiedAt.set(row.id, Date.now());
     },
     invalidateSnapshots: () => verifiedAt.clear(),
@@ -344,7 +411,12 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
         const owned = orders.filter(o => o.tsym === row.symbol && o.exch === row.exchange &&
           o.prd === row.product && o.side === (row.side === "long" ? "S" : "B"));
         const order = owned.find(o => o.orderId === row.orderId);
-        if (order) recordFill(row, row.groupId ? membersForStop(row).map(lot => lot.lotId) : row.lotId, order);
+        const validEmergencyOrder = row.kind !== "emergency_exit" || order &&
+          snapshotStartedAt >= row.pending?.since && Date.now() - snapshotStartedAt <= 15_000 &&
+          order.quantity === row.quantity && order.priceType === "LMT" && Number(order.price) === row.pending?.price;
+        if (order && validEmergencyOrder) {
+          recordFill(row, row.groupId ? membersForStop(row).map(lot => lot.lotId) : row.lotId, order);
+        }
         const child = owned.find(o => o.orderId === row.partial?.orderId);
         if (child) recordFill(row, row.partial.selectedLotId ?? row.lotId, child);
       }
@@ -354,6 +426,10 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
           return;
         }
         recordFill(row, row.groupId ? membersForStop(row).map(lot => lot.lotId) : row.lotId, order);
+        if (row.kind === "emergency_exit") {
+          for (const lot of membersForStop(row) ?? []) store.disableEntryLot(account, lot.lotId, row.lifecycle);
+          return;
+        }
         if (row.groupId) {
           const members = membersForStop(row) ?? [];
           for (const lot of members) {

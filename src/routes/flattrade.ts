@@ -279,6 +279,10 @@ const createFlattradeRouter = (
       }
       const managedStop = protection?.stopForLot(lot) ?? protection?.stops.get(lot.symbol, null);
       if (!managedStop) {
+        if (reason === "Manual exit" && protection) {
+          const order = await protection.emergencyExit(lot);
+          return reply(202, { lot, brokerOrderId: order.orderId, emergency: true });
+        }
         return reply(409, { message: "A confirmed SL-LMT is required before this position can be exited" });
       }
       if (managedStop) {
@@ -411,7 +415,7 @@ const createFlattradeRouter = (
         const groupStop = protection?.stops.list(symbol).find(row =>
           row.groupId && group.some(lot =>
             row.groupId === (lot.entryOrderId || `legacy:${lot.lotId}`)));
-        const members = groupStop ? [group[0]] : group;
+        const members = groupStop || !group.some(lot => protection?.stopForLot(lot)) ? [group[0]] : group;
         const outcomes = [];
         for (const lot of members) {
           const result = await performLotExit(lot.lotId, "Manual exit", ltp);

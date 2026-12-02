@@ -158,6 +158,10 @@ function createLotLedger(directory) {
   });
 
   return {
+    hasProtectiveFill(account: string, orderId: string, filled: number) {
+      const row = db.prepare("SELECT filled FROM protective_fill WHERE account=? AND order_id=?").get(account, orderId);
+      return row != null && Number(row.filled) === filled;
+    },
     applyProtectiveFill(account: string, positionId: string, symbol: string, lotIds: string | string[] | null,
       orderId: string, filled: number, average: number) {
       db.exec("BEGIN IMMEDIATE");

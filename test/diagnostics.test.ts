@@ -3,7 +3,17 @@ import { once } from "node:events";
 import { test } from "node:test";
 import axios, { AxiosError } from "axios";
 import express from "express";
-import { installOutboundDiagnostics, requestDiagnostics } from "../src/services/diagnostics.js";
+import { errorDetails, installOutboundDiagnostics, requestDiagnostics } from "../src/services/diagnostics.js";
+
+test("broker details preserve allowlisted error text but exclude untrusted values", () => {
+  const details = message => errorDetails({ response: { data: { stat: "Not_Ok", emsg: message } } });
+  assert.equal(details("Invalid Input : Missing uid or actid or prd.").brokerMessage,
+    "Invalid Input : Missing uid or actid or prd.");
+  assert.equal(details("Invalid trigger price").brokerMessage, "Invalid trigger price");
+  assert.equal(details("Invalid trigger price secret-token").brokerMessage, null);
+  assert.equal(details("Invalid price 12345").brokerMessage, null);
+  assert.equal(details("Invalid price\nsecret").brokerMessage, null);
+});
 
 test("request diagnostics use route templates and omit URLs, headers and bodies", async t => {
   const lines: string[] = [];

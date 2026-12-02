@@ -431,7 +431,12 @@ function createReconciliationService({
         }
       }
       if (!rule && protection?.lotWise(tsym) && !orderMismatch) {
-        positionStatuses[tsym] = managed.some(row => row.state === "uncertain") ? "ACTION REQUIRED" : "OPEN – LOT-WISE";
+        if (managed.some(row => row.kind === "emergency_exit" && row.state === "uncertain")) {
+          discrepancies++;
+          unresolved++;
+        }
+        positionStatuses[tsym] = managed.some(row => row.state === "uncertain") ? "ACTION REQUIRED" :
+          managed.some(row => row.kind === "emergency_exit") ? "EXITING" : "OPEN – LOT-WISE";
         continue;
       }
       if (!rule) {
@@ -837,6 +842,7 @@ export {
   INTERVAL_MS,
   asBook,
   aggregateFills,
+  orderFillMismatch,
   mergeOrderBooks,
   getOrderState,
 };

@@ -196,6 +196,102 @@ test("definite placement rejection releases ownership; gateway failures do not",
   assert.equal(ambiguous.list().length, 1);
 });
 
+test("classifies an Axios HTTP 400 broker rejection without exposing broker text", async t => {
+  const { db } = fixture(t);
+  const lines: string[] = [];
+  const original = console.log;
+  console.log = line => lines.push(String(line));
+  t.after(() => { console.log = original; });
+  let calls = 0;
+  const mock = t.mock.method(axios, "post", async () => {
+    calls++;
+    throw Object.assign(new Error("request failed"), {
+      isAxiosError: true, code: "ERR_BAD_REQUEST",
+      response: { status: 400, data: { stat: "Not_Ok", emsg: "Invalid input mock-account mock-session unexpected-secret" } },
+    });
+  });
+  const stops = createBrokerStops({ db, getSession: () => account, tradingEnabled: () => true });
+  await assert.rejects(stops.arm(spec), error => {
+    assert.ok(error instanceof Error);
+    assert.ok("code" in error);
+    assert.equal(error.code, "BROKER_REJECTED");
+    assert.match(error.message, /invalid_request/);
+    assert.doesNotMatch(error.message, /mock-account|mock-session|unexpected-secret/);
+    return true;
+  });
+  assert.equal(stops.list().length, 0);
+  assert.equal(calls, 1);
+  const result = lines.map(line => JSON.parse(line)).find(entry => entry.event === "broker_stop_response");
+  assert.equal(result.acknowledgement, "not_ok");
+  assert.equal(result.httpStatus, 400);
+  assert.equal(result.brokerStatus, "Not_Ok");
+  assert.doesNotMatch(lines.join(" "), /mock-account|mock-session|unexpected-secret/);
+  mock.mock.restore();
+});
+
+test("HTTP 500 and invalid or missing acknowledgements retain ownership without retries", async t => {
+  const { options } = fixture(t);
+  for (const response of [
+    { status: 500, data: { stat: "Not_Ok", emsg: "Invalid input" } },
+    { status: 400, data: { stat: "Ok", norenordno: "unexpected" } },
+    { status: 400, data: { stat: "Not_Ok", emsg: "Gateway timeout" } },
+    { status: 400, data: "unparseable" },
+  ]) {
+    let calls = 0;
+    const stops = createBrokerStops({ ...options, request: async () => {
+      calls++;
+      throw Object.assign(new Error("failed"), { isAxiosError: true, response });
+    } });
+    await assert.rejects(stops.arm(spec), { code: "BROKER_UNCERTAIN" });
+    await assert.rejects(stops.arm(spec), /owns/);
+    assert.equal(calls, 1);
+    const row = stops.get(spec.symbol, null);
+    assert.equal(row.state, "uncertain");
+    options.db.prepare("DELETE FROM broker_stop WHERE id=?").run(row.id);
+  }
+});
+
+test("emergency intent requires a matching definite rejection and survives an uncertain submission", async t => {
+  const path = `.emergency-exit-${randomUUID()}.sqlite`;
+  let db = new DatabaseSync(path);
+  t.after(() => { db.close(); unlinkSync(path); });
+  let submissions = 0;
+  const options = { getSession: () => account, tradingEnabled: () => true,
+    request: async () => {
+      submissions++;
+      if (submissions === 1) return { stat: "Not_Ok", emsg: "Invalid input" };
+      throw Object.assign(new Error("network timeout"), { isAxiosError: true, code: "ETIMEDOUT" });
+    } };
+  const stops = createBrokerStops({ db, ...options });
+  await assert.rejects(stops.emergencyExit(spec, 99.95), /No definite protection rejection/);
+  await assert.rejects(stops.arm(spec), { code: "BROKER_REJECTED" });
+  assert.ok(stops.rejected(spec.symbol, spec.lotId));
+  await assert.rejects(stops.emergencyExit({ ...spec, lifecycle: "different" }, 99.95), /No definite protection rejection/);
+  await assert.rejects(stops.emergencyExit(spec, 99.95), { code: "BROKER_UNCERTAIN" });
+  db.close();
+  db = new DatabaseSync(path);
+  const restarted = createBrokerStops({ db, ...options });
+  await restarted.observe([]);
+  await assert.rejects(restarted.emergencyExit(spec, 99.95), /already owns/);
+  await assert.rejects(restarted.arm(spec), /already owns/);
+  assert.equal(submissions, 2);
+  const pending = restarted.get(spec.symbol, spec.lotId);
+  assert.equal(pending.kind, "emergency_exit");
+  const matching = snapshot(pending, { orderId: "broker-1", status: "OPEN", priceType: "LMT", price: 99.95 });
+  await restarted.observe([{ ...matching, price: 99.9 }]);
+  assert.equal(restarted.get(spec.symbol, spec.lotId).orderId, null);
+  await restarted.observe([matching]);
+  assert.equal(restarted.get(spec.symbol, spec.lotId).orderId, "broker-1");
+});
+
+test("a confirmed unfilled rejection in the order book is retained as rejection evidence", async t => {
+  const { stops } = fixture(t);
+  const placed = await stops.arm(spec);
+  await stops.observe([snapshot(placed, { status: "REJECTED" })], () => {});
+  assert.equal(stops.get(spec.symbol, spec.lotId), null);
+  assert.equal(stops.rejected(spec.symbol, spec.lotId).lifecycle, spec.lifecycle);
+});
+
 test("lost modification response never authorizes a duplicate: only fresh matching order terms recover it", async t => {
   const { options, ready } = fixture(t);
   const row = await ready();

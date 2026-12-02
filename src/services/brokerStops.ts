@@ -77,7 +77,7 @@ function orderFields(row: BrokerStopRow, place: boolean, quantity: number, price
   if (trigger !== undefined) fields.trgprc = trigger.toFixed(2);
   if (place) Object.assign(fields, {
     actid: row.account, prd: row.product, trantype: row.side === "long" ? "S" : "B",
-    ordersource: "API", remarks: trigger === undefined ? row.partial.remarks : row.remarks,
+    ordersource: "API", remarks: trigger === undefined && row.partial ? row.partial.remarks : row.remarks,
   });
   else fields.norenordno = row.orderId;
   return fields;
@@ -179,6 +179,8 @@ export function createBrokerStops({
   // crashing between commit and send, must never authorize a second submission.
   async function send(row: BrokerStopRow, action: Action, fields: Record<string, string>, session: BrokerSession, child = false) {
     let response: Record<string, unknown> | null = null;
+    let responseStatus: number | null = null;
+    let requestError: unknown = null;
     const started = Date.now();
     diagnostic("broker_stop_request", {
       stopId: row.id, action, child, state: row.state, quantity: Number(fields.qty) || null,
@@ -187,28 +189,39 @@ export function createBrokerStops({
     });
     try { response = await request(action, fields, session) as Record<string, unknown>; }
     catch (error) {
+      requestError = error;
+      if (axios.isAxiosError(error) && error.response) {
+        responseStatus = error.response.status;
+        const data = error.response.data;
+        if (data && typeof data === "object" && !Array.isArray(data)) response = data;
+      }
       diagnostic("broker_stop_request_failed", {
         stopId: row.id, action, child, durationMs: Date.now() - started, ...errorDetails(error),
       });
     }
     const id = action === "PlaceOrder" ? response?.norenordno : response?.result ?? response?.norenordno;
-    const explicitRejection = response?.stat === "Not_Ok" && text(response.emsg) && !id &&
+    const explicitRejection = (!requestError || responseStatus !== null && responseStatus >= 400 && responseStatus < 500) &&
+      response?.stat === "Not_Ok" && text(response.emsg) && !id &&
       /\b(reject(?:ed|ion)?|invalid|denied|insufficient|not allowed|not found|not permitted|not enabled)\b/i.test(response.emsg) &&
       !/\b(timed?\s*out|timeout|network|connection|internal|gateway|unavailable)\b/i.test(response.emsg);
     diagnostic("broker_stop_response", {
       stopId: row.id, action, child, durationMs: Date.now() - started,
       hasOrderId: text(id), explicitRejection,
       orderId: typeof id === "string" && /^\d{1,32}$/.test(id) ? id : null,
-      acknowledgement: !response ? "no_response" : response.stat !== "Ok" ? "not_ok" :
+      acknowledgement: !response ? "no_response" : requestError && !explicitRejection ? "http_error_uncertain" :
+        response.stat !== "Ok" ? "not_ok" :
         !text(id) ? "missing_or_invalid_id" : action !== "PlaceOrder" && id !== row.orderId ?
           "order_id_mismatch" : "accepted",
-      ...errorDetails({ response: { data: response } }),
+      ...errorDetails({ response: { status: responseStatus, data: response } }),
     });
     const current = latest(row);
     if (!current) return { ...row, state: "released" as const };
-    if (response?.stat !== "Ok" || !text(id) || (action !== "PlaceOrder" && id !== row.orderId)) {
+    if (requestError || response?.stat !== "Ok" || !text(id) || (action !== "PlaceOrder" && id !== row.orderId)) {
       if (current.version === row.version) {
-        if (explicitRejection && action === "PlaceOrder" && !child) store.release(row);
+        if (explicitRejection && action === "PlaceOrder" && !child) {
+          if (row.kind === "emergency_exit") store.release(row);
+          else store.rejectPlacement(row);
+        }
         else if (explicitRejection && child) patch(row, {
           state: "uncertain", partial: { ...row.partial, stage: "blocked", uncoveredQuantity: row.partial.quantity },
           message: "Selected exit rejected: remainder protected; verify the position directly with Flattrade",
@@ -218,7 +231,11 @@ export function createBrokerStops({
         });
         else patch(row, { state: "uncertain", message: "Broker acknowledgement uncertain; verify Flattrade, do not resubmit" });
       }
-      throw stopError(502, explicitRejection ? `Flattrade rejected the order request: ${response.emsg}` :
+      const details = errorDetails({ response: { data: response } });
+      const reason = [details.brokerMessageCategory, details.brokerMessageSubject]
+        .filter((value, index, values) => value && values.indexOf(value) === index).join(", ");
+      const brokerMessage = details.brokerMessage || reason;
+      throw stopError(502, explicitRejection ? `Flattrade rejected the order request${brokerMessage ? ` (${brokerMessage})` : ""}` :
         "Broker acknowledgement uncertain; verify Flattrade, do not resubmit",
         explicitRejection ? "BROKER_REJECTED" : "BROKER_UNCERTAIN");
     }
@@ -249,6 +266,24 @@ export function createBrokerStops({
       tag: row.remarks, quantity: row.quantity, trigger: row.trigger, target: row.target, step: row.step,
     });
     return send(row, "PlaceOrder", orderFields(row, true, row.quantity, stopLimit(row), row.trigger), session);
+  }
+
+  async function emergencyExit(spec: BrokerStopSpec, price: number) {
+    const row: BrokerStopRow = {
+      ...spec, id: randomUUID(), version: 1, orderId: null, state: "exiting", message: "Emergency limit exit awaiting broker confirmation",
+      remarks: tag(), pending: { kind: "exit", since: Date.now(), price }, partial: null, terminal: null,
+      account: "", filledQuantity: 0, activated: false, kind: "emergency_exit",
+    };
+    validate(row);
+    if (!exactPaise(price) || paise(price) % paise(row.tick) !== 0) throw stopError(400, "Invalid emergency exit limit");
+    const session = sessionFor();
+    row.account = session.userid;
+    store.insert(row);
+    diagnostic("emergency_exit_intent", {
+      stopId: row.id, symbol: row.symbol, exchange: row.exchange, product: row.product,
+      tag: row.remarks, quantity: row.quantity, price,
+    });
+    return send(row, "PlaceOrder", orderFields(row, true, row.quantity, price), session);
   }
 
   async function edit(ref: BrokerStopRow, changes: StopEdit) {
@@ -340,7 +375,10 @@ export function createBrokerStops({
           callback(row.terminal);
           fresh.delete(row.id);
           lastObservationIssue.delete(row.id);
-          store.release(row);
+          if (row.kind !== "emergency_exit" && row.pending?.kind === "place" &&
+              statusOf(row.terminal) === "REJECTED" && row.terminal.quantity === row.quantity &&
+              row.terminal.filledQuantity === 0 && !row.activated) store.recordRejection(row);
+          else store.release(row);
           return null;
         }
         return row;
@@ -413,6 +451,13 @@ export function createBrokerStops({
         previousFilled: row.filledQuantity, observedFilled: order.filledQuantity,
       });
       patch(row, { state: "uncertain", message: "Regressive broker fill snapshot; verify Flattrade" });
+      return;
+    }
+    if (row.kind === "emergency_exit" &&
+        (order.quantity !== row.quantity || order.priceType !== "LMT" ||
+          Number(order.price) !== row.pending?.price)) {
+      observationIssue(row, { reason: "emergency_exit_terms_unconfirmed", state: row.state });
+      patch(row, { state: "uncertain", message: "Emergency exit order terms do not match; verify Flattrade" });
       return;
     }
     if (row.orderId === null) {
@@ -533,6 +578,6 @@ export function createBrokerStops({
     return store.list();
   }
 
-  return { list: store.list, get: store.get, arm, edit, advance, exit, disable, observe,
+  return { list: store.list, get: store.get, rejected: store.rejected, arm, emergencyExit, edit, advance, exit, disable, observe,
     resize: (row: BrokerStopRow, quantity: number) => edit(row, { quantity }) };
 }

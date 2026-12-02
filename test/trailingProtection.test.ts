@@ -131,6 +131,57 @@ test("entry fill arms one grouped SL-LMT and server target trailing advances it"
   assert.deepEqual(f.writes.map(w => w.action), ["PlaceOrder", "PlaceOrder", "ModifyOrder", "ModifyOrder"]);
 });
 
+test("lot sync discovers later entry groups without changing an owned stop", async t => {
+  const f = fixture(t);
+  await f.entry(75);
+  const [year, month, day] = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" })
+    .format(new Date()).split("-");
+  const date = `${day}-${month}-${year}`;
+  f.trades[0].fltm = `${date} 09:20:00`;
+  f.trades.push(
+    { ...f.trades[0], norenordno: "ENTRY-B", flid: "FB", fltm: `${date} 09:21:00` },
+    { ...f.trades[0], norenordno: "ENTRY-C", flid: "FC", fltm: `${date} 09:22:00` },
+  );
+  Object.assign(f.positions[0], { netqty: "225", daybuyqty: "225" });
+  const originalStop = structuredClone(f.protection.stops.list(symbol));
+  const writeCount = f.writes.length;
+
+  const missingFill = f.trades.pop();
+  const incomplete = await f.request("POST", "/lots/sync");
+  assert.equal(incomplete.body.lots.length, 1);
+  assert.equal(f.writes.length, writeCount);
+  f.trades.push(missingFill);
+  const result = await f.request("POST", "/lots/sync");
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.body.lots.map(lot => [lot.entryOrderId, lot.remainingQuantity]),
+    [["1", 75], ["ENTRY-B", 75], ["ENTRY-C", 75]]);
+  assert.deepEqual(result.body.lots.map(lot => lot.protectionEnabled), [true, false, false]);
+  assert.deepEqual(f.protection.stops.list(symbol), originalStop);
+  assert.equal(f.writes.length, writeCount);
+  const repeated = await f.request("POST", "/lots/sync");
+  assert.equal(repeated.body.lots.length, 3);
+  assert.deepEqual(f.protection.stops.list(symbol), originalStop);
+  assert.equal(f.writes.length, writeCount);
+  f.trades.forEach((fill, index) => { fill.fltm = `01-12-2026 09:2${index}:00`; });
+  f.trades.unshift(
+    { ...f.trades[0], norenordno: "OLD-ENTRY", flid: "OLD-B", fltm: "01-12-2026 09:10:00" },
+    { ...f.trades[0], norenordno: "OLD-EXIT", flid: "OLD-S", fltm: "01-12-2026 09:11:00", trantype: "S" },
+  );
+  Object.assign(f.positions[0], { daybuyqty: "300", daysellqty: "75" });
+  await f.protection.ensureBrokerStops(f.positions[0], f.trades, f.orders);
+  assert.deepEqual(f.protection.stops.list(symbol), originalStop);
+  assert.equal(f.writes.length, writeCount);
+  assert.equal(f.lots.listBySymbol(session.userid, symbol).some(lot => lot.entryOrderId === "OLD-ENTRY"), false);
+  const recovered = f.lots.listBySymbol(session.userid, symbol).find(lot => lot.entryOrderId === "ENTRY-B");
+  await assert.rejects(f.protection.configureLot(recovered, { stopLoss: 90 }), /settings require reconciliation/);
+  assert.equal(f.writes.length, writeCount);
+  f.orders.push({ ...bookPosition, norenordno: "ENTRY-B", trantype: "B", qty: "75",
+    status: "COMPLETE", fillshares: "75" });
+  await f.protection.onEntry({ symbol, orderId: "ENTRY-B", settings }, f.positions[0], f.trades, f.orders);
+  assert.equal(f.writes.length, writeCount + 1);
+  assert.equal(f.lots.get(session.userid, recovered.lotId).protectionEnabled, true);
+});
+
 test("contract lots from one entry share a target-trailing SL-LMT group", async t => {
   const f = fixture(t);
   assert.equal(f.store.brokerStopsEnabled(session.userid, symbol), true);

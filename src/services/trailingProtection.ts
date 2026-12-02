@@ -18,6 +18,7 @@ type ManagedLot = {
   stopLoss: number | null;
   target: number | null;
   side: "long" | "short";
+  protectionEnabled: boolean;
 };
 type LotGroup = { anchor: ManagedLot; members: ManagedLot[]; groupId: string };
 export function entryTrailSettings(raw: unknown) {
@@ -124,11 +125,16 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
     }
     return { position, opening, trades, lifecycle, orders };
   }
-  const syncLots = ({ position, trades }) => {
+  const syncLots = ({ position, trades, opening }) => {
     const lotSize = Number(position.ls);
     if (!Number.isSafeInteger(lotSize) || lotSize < 1) throw conflict("Broker contract lot size is unavailable");
     const previous = lots.listBySymbol(account, position.tsym);
-    const plan = planLotSync({ position, trades, lotSize, existingLots: previous });
+    const first = trades.find(fill => fill.tsym === position.tsym && fill.exch === position.exch &&
+      fill.prd === position.prd && fill.norenordno === opening.openingOrderId && fill.flid === opening.openingFillId);
+    if (!first) throw conflict("Opening fill is unavailable for lot reconciliation");
+    const currentTrades = trades.filter(fill => fill.tsym === position.tsym && fill.exch === position.exch &&
+      fill.prd === position.prd && fill.fltm >= first.fltm);
+    const plan = planLotSync({ position, trades: currentTrades, lotSize, existingLots: previous });
     if (plan.staleIds.length || plan.lots.some(l => l.remainingQuantity && l.legacy)) {
       throw conflict("Lot identity cannot be verified against broker executions");
     }
@@ -255,9 +261,12 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
     } else await stops.arm(config);
     if (lot) lots.updateProtection(account, lot.lotId, { stopLoss: trigger, target, protectionEnabled: true });
   }
-  async function configureGroup(ctx, group, trigger, target, step) {
+  async function configureGroup(ctx, group, trigger, target, step, allowRecovered = false) {
     if (!group.members.length || group.members.some(lot => isLotExitPending(lot))) {
       throw conflict("Lot group is exiting or has no open quantity");
+    }
+    if (!allowRecovered && group.members.some(lot => !lot.protectionEnabled)) {
+      throw conflict("Entry protection settings require reconciliation before arming this lot group");
     }
     const existing = stops.list(ctx.position.tsym).filter(row =>
       row.groupId === group.groupId || group.members.some(lot => row.lotId === lot.lotId));
@@ -298,7 +307,11 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
     if (!store.matchesLifecycle(account, ctx.position, ctx.opening, rule)) throw conflict("Position lifecycle changed");
     if (!brokerEnabled(rule.tsym)) return;
     if (stops.get(rule.tsym, null)) throw conflict("Disable the legacy symbol broker stop and confirm cancellation before enabling per-lot stops");
-    for (const group of groups(openLots(ctx))) {
+    const slices = groups(openLots(ctx));
+    if (slices.some(group => group.members.some(lot => !lot.protectionEnabled))) {
+      throw conflict("Entry protection settings require reconciliation before arming this lot group");
+    }
+    for (const group of slices) {
       const row = stops.list(rule.tsym).find(item =>
         item.groupId === group.groupId || group.members.some(lot => item.lotId === lot.lotId));
       await configureGroup(ctx, group,
@@ -338,7 +351,8 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
       for (const group of groups(openLots(ctx))) {
         const existing = stops.list(position.tsym).some(row =>
           row.groupId === group.groupId || group.members.some(lot => lot.lotId === row.lotId));
-        if (existing || group.members.some(lot => store.lotOptedOut(account, lot.lotId, ctx.lifecycle))) continue;
+        if (existing || group.members.some(lot => !lot.protectionEnabled ||
+          store.lotOptedOut(account, lot.lotId, ctx.lifecycle))) continue;
         await configureGroup(ctx, group, group.anchor.stopLoss ?? rule.slPrice,
           group.anchor.target ?? rule.targetPrice, rule.trailPoints);
       }
@@ -352,6 +366,9 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
       if (rule && !store.matchesLifecycle(account, ctx.position, ctx.opening, rule)) throw conflict("Position lifecycle changed");
       store.setLotWise(account, symbol, true);
       const slices = groups(openLots(ctx));
+      if (slices.some(group => group.members.some(lot => !lot.protectionEnabled))) {
+        throw conflict("Entry protection settings require reconciliation before arming this lot group");
+      }
       const sign = ctx.opening.side === "long" ? 1 : -1;
       const configs = slices.map(group => ({
         group,
@@ -472,7 +489,7 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
             } else {
               const identity = JSON.stringify([account, position.exch, position.prd, position.token, opening.openingOrderId, opening.openingFillId]);
               if (row.lifecycle !== identity) throw conflict("Broker stop fill belongs to a different position lifecycle");
-              if (Number(position.ls) > 0) syncLots({ position, trades });
+              if (Number(position.ls) > 0) syncLots({ position, trades, opening });
             }
             for (const lot of lots.listBySymbol(account, row.symbol)) {
               if (lot.remainingQuantity && !lot.executionIntentId && lot.status === "EXIT_PARTIALLY_FILLED" &&
@@ -603,7 +620,7 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
             prior?.trigger ?? (settings.resizeOnly ? rule.slPrice : rounded(group.anchor.entryAveragePrice - sign * settings.stopPoints)),
             prior?.target ?? (settings.resizeOnly ? rule.targetPrice :
               rounded(group.anchor.entryAveragePrice + sign * settings.targetPoints)),
-            prior?.step ?? settings.trailPoints ?? rule.trailPoints);
+            prior?.step ?? settings.trailPoints ?? rule.trailPoints, true);
         }
       }
       if (getOrderState(matchingOrder) === "final") finish();

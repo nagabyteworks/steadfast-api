@@ -1,7 +1,11 @@
 // Splits a broker position into contract lots and reconciles them with the stored lot ledger.
 // Pure planning only: the route persists the result.
 
+import { reconstructOpeningFill } from "./positionLifecycle.js";
+
 const PENDING_STATUSES = ["EXIT_PENDING", "EXIT_PARTIALLY_FILLED"];
+
+export class LotDiscoveryError extends Error {}
 
 export const isLotExitPending = (lot) => PENDING_STATUSES.includes(lot.status);
 
@@ -101,6 +105,57 @@ export const planLotSync = ({ position, trades, lotSize, existingLots }) => {
     .filter((lot) => !plannedIds.has(lot.lotId) && lot.remainingQuantity > 0 && !isLotExitPending(lot))
     .map((lot) => lot.lotId);
   return { lots: planned, staleIds };
+};
+
+export const planMissingProtectedLots = ({ position, trades, lotSize, existingLots, tradingDay }) => {
+  let opening;
+  try {
+    opening = reconstructOpeningFill(position, trades, tradingDay);
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("Position needs reconciliation:")) {
+      throw new LotDiscoveryError("position_history_unverified");
+    }
+    throw error;
+  }
+  if (opening.status !== "open" || !Number.isSafeInteger(lotSize) || lotSize <= 0 ||
+      Number(position.cfbuyqty) !== 0 || Number(position.cfsellqty) !== 0) {
+    throw new LotDiscoveryError("entry_groups_unverified");
+  }
+  const related = trades.filter(fill => fill.tsym === position.tsym &&
+    fill.exch === position.exch && fill.prd === position.prd);
+  const first = related.find(fill =>
+    fill.norenordno === opening.openingOrderId && fill.flid === opening.openingFillId);
+  if (!first) throw new LotDiscoveryError("opening_fill_missing");
+  const current = related.filter(fill => fill.fltm >= first.fltm);
+  const side = opening.side === "long" ? "B" : "S";
+  if (current.some(fill => fill.trantype !== side) ||
+      current.reduce((sum, fill) => sum + Number(fill.flqty), 0) !== opening.quantity) {
+    throw new LotDiscoveryError("exit_or_reversal_unallocated");
+  }
+  const plan = planLotSync({ position, trades: current, lotSize, existingLots: [] });
+  if (plan.lots.some(lot => lot.legacy)) throw new LotDiscoveryError("entry_groups_incomplete");
+  const expected = new Map<string, number>();
+  for (const lot of plan.lots) {
+    expected.set(lot.entryOrderId, (expected.get(lot.entryOrderId) ?? 0) + lot.quantity);
+  }
+  const present = new Map<string, number>();
+  for (const lot of existingLots.filter(lot => lot.remainingQuantity > 0)) {
+    if (lot.positionId !== `${position.exch}:${position.prd}:${position.tsym}` ||
+        lot.side !== opening.side || !lot.entryOrderId || lot.remainingQuantity !== lot.quantity ||
+        lot.executionIntentId || isLotExitPending(lot)) {
+      throw new LotDiscoveryError("existing_lots_mismatch");
+    }
+    present.set(lot.entryOrderId, (present.get(lot.entryOrderId) ?? 0) + lot.remainingQuantity);
+  }
+  for (const [orderId, quantity] of present) {
+    if (expected.get(orderId) !== quantity) throw new LotDiscoveryError("existing_lots_mismatch");
+  }
+  const knownIds = new Set(existingLots.map(lot => lot.lotId));
+  const missing = plan.lots.filter(lot => !present.has(lot.entryOrderId));
+  if (missing.some(lot => knownIds.has(lot.lotId))) {
+    throw new LotDiscoveryError("existing_lot_history");
+  }
+  return missing.map(lot => ({ ...lot, protectionEnabled: false }));
 };
 
 // In lot-wise mode both scopes stay active; the nearer level crosses first.

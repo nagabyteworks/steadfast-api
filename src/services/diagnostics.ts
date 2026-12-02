@@ -16,14 +16,16 @@ const networkCodes = new Set([
 ]);
 
 const safeBrokerWords = new Set([
-  "a", "account", "actid", "allowed", "amount", "and", "api", "band", "be", "below", "broker",
-  "buy", "cannot", "check", "contract", "denied", "disabled", "distance", "enabled", "exchange",
+  "a", "account", "actid", "allowed", "amount", "and", "api", "band", "be", "below", "belongs", "broker",
+  "buy", "cannot", "check", "contract", "denied", "different", "disabled", "distance", "enabled", "exchange",
   "exch", "expired", "field", "for", "fund", "funds", "greater", "in", "input", "insufficient",
-  "instrument", "invalid", "is", "key", "less", "limit", "lmt", "lot", "margin", "missing",
+  "instrument", "invalid", "is", "key", "less", "lifecycle", "limit", "lmt", "lot", "margin", "missing",
   "must", "not", "of", "or", "order", "permitted", "prc", "prctyp", "prd", "price", "product",
-  "qty", "quantity", "rejected", "required", "sell", "session", "size", "sl", "stop", "symbol",
+  "position", "protection", "qty", "quantity", "rejected", "required", "sell", "session", "size", "sl", "stop", "symbol",
   "than", "the", "tick", "to", "trading", "trigger", "trgprc", "tsym", "type", "uid", "value",
 ]);
+
+const brokerFields = ["uid", "actid", "exch", "tsym", "qty", "prc", "prctyp", "prd", "trgprc"];
 
 function safeBrokerMessage(message: string): string | null {
   if (!message || message.length > 500 || !/^[a-zA-Z _.,:;/-]+$/.test(message)) return null;
@@ -60,6 +62,8 @@ export function errorDetails(error: unknown): Details {
     brokerStatus: body.stat === "Ok" || body.stat === "Not_Ok" ? body.stat : null,
     brokerMessageCategory: category,
     brokerMessageSubject: reason,
+    brokerMessageFields: brokerFields.filter(field =>
+      new RegExp(`\\b${field}\\b`, "i").test(message)).join(",") || null,
     brokerMessage: safeBrokerMessage(message),
   };
 }
@@ -67,6 +71,16 @@ export function errorDetails(error: unknown): Details {
 export const requestDiagnostics: RequestHandler = (req, res, next) => {
   const started = Date.now();
   const requestId = randomUUID();
+  let responseMessage: string | null = null;
+  let responseError: string | null = null;
+  const json = res.json;
+  res.json = function (body) {
+    if (res.statusCode >= 400 && body && typeof body === "object" && !Array.isArray(body)) {
+      if (typeof body.message === "string") responseMessage = safeBrokerMessage(body.message);
+      if (typeof body.error === "string") responseError = safeBrokerMessage(body.error);
+    }
+    return json.call(this, body);
+  };
   // Only application-owned route templates are logged; URLs can contain credentials.
   const prefix = /^\/(flattrade|shoonya|virtual)(?:\/|$)/i.exec(req.path)?.[1]?.toLowerCase() ?? "system";
   let logged = false;
@@ -81,6 +95,8 @@ export const requestDiagnostics: RequestHandler = (req, res, next) => {
       status: res.statusCode,
       durationMs: Date.now() - started,
       completed,
+      responseMessage,
+      responseError,
     });
   };
   res.once("finish", () => finish(true));

@@ -65,6 +65,28 @@ test("lot ledger persists independent allocations and restarts", (t) => {
   assert.equal(lot.entryAveragePrice, 100);
 });
 
+test("inserting discovered lots is atomic and never overwrites another account", (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "steadfast-lot-discovery-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  let ledger = createLotLedger(directory);
+  const lot = {
+    lotId: "existing", positionId: "NFO:M:NIFTYCE", symbol: "NIFTYCE", exchange: "NFO",
+    productType: "M", side: "long", quantity: 75, remainingQuantity: 75,
+    entryOrderId: "entry", entryAveragePrice: 100,
+  };
+  ledger.save("other-account", lot);
+  assert.throws(() => ledger.insertMissing("account", [
+    { ...lot, lotId: "new", protectionEnabled: false }, lot,
+  ]), /already exists/);
+  assert.equal(ledger.get("account", "new"), null);
+  assert.equal(ledger.get("other-account", "existing").remainingQuantity, 75);
+  ledger.insertMissing("account", [{ ...lot, lotId: "new", protectionEnabled: false }]);
+  ledger.close();
+  ledger = createLotLedger(directory);
+  t.after(() => ledger.close());
+  assert.equal(ledger.get("account", "new").protectionEnabled, false);
+});
+
 test("lot exit reservation prevents duplicate submissions and partial fills", (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "steadfast-lot-exit-test-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));

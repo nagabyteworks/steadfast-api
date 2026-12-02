@@ -12,11 +12,13 @@ import { requireTradingEnabled } from "../middleware/requireTradingEnabled.js";
 import { requireInternalToken } from "../middleware/requireInternalToken.js";
 import { createRiskRouter } from "./risk.js";
 import {
-  effectiveLotLevels, isLotExitPending, isLotMonitorable, lotMonitorRule, lotRevision, planLotSync,
+  effectiveLotLevels, isLotExitPending, isLotMonitorable, lotMonitorRule, lotRevision,
+  LotDiscoveryError, planLotSync, planMissingProtectedLots,
 } from "../domain/lotSync.js";
 import { isFreshQuote } from "../domain/quoteFreshness.js";
 import { entryTrailSettings, type TrailingProtection } from "../services/trailingProtection.js";
 import { getOrderState } from "../services/reconciliationService.js";
+import { diagnostic } from "../services/diagnostics.js";
 import { apiDirectory } from "../runtimePaths.js";
 import type { StoredCredentials, SymbolStrike } from "../types/domain.js";
 
@@ -149,7 +151,7 @@ const createFlattradeRouter = (
           if (!Number.isSafeInteger(netQuantity) || netQuantity === 0) continue;
           const positionId = `${position.exch}:${position.prd}:${position.tsym}`;
           openPositionIds.add(positionId);
-          if (protection?.ownsSymbol(position.tsym) || protection?.isBusy(position.tsym)) continue;
+          if (protection?.isBusy(position.tsym)) continue;
           let lotSize = Number(position.ls);
           if (!Number.isSafeInteger(lotSize) || lotSize <= 0) {
             try {
@@ -157,6 +159,44 @@ const createFlattradeRouter = (
             } catch {
               lotSize = 0;
             }
+          }
+          if (protection?.isBusy(position.tsym)) continue;
+          if (protection?.ownsSymbol(position.tsym)) {
+            await protection.exclusive(position.tsym, async () => {
+              const existingLots = lotLedger.listBySymbol(account, position.tsym);
+              const recorded = existingLots.reduce((sum, lot) => sum + lot.remainingQuantity, 0);
+              if (recorded >= Math.abs(netQuantity)) return;
+              if (positions.filter(item => item.tsym === position.tsym && Number(item.netqty) !== 0).length !== 1 ||
+                  !Array.isArray(tradeResponse.data)) {
+                diagnostic("broker_lot_discovery_blocked", {
+                  symbol: position.tsym, reason: "broker_snapshot_unverified",
+                  brokerQuantity: Math.abs(netQuantity), recordedQuantity: recorded,
+                });
+                return;
+              }
+              try {
+                const missing = planMissingProtectedLots({
+                  position, trades, lotSize, existingLots,
+                  tradingDay: new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date()),
+                });
+                lotLedger.insertMissing(account, missing);
+                if (missing.length) {
+                  monitoredLotsChanged = true;
+                  diagnostic("broker_lot_discovery", {
+                    symbol: position.tsym, addedLots: missing.length,
+                    addedGroups: new Set(missing.map(lot => lot.entryOrderId)).size,
+                    brokerQuantity: Math.abs(netQuantity), recordedQuantity: recorded,
+                  });
+                }
+              } catch (error) {
+                if (!(error instanceof LotDiscoveryError)) throw error;
+                diagnostic("broker_lot_discovery_blocked", {
+                  symbol: position.tsym, reason: error.message,
+                  brokerQuantity: Math.abs(netQuantity), recordedQuantity: recorded,
+                });
+              }
+            });
+            continue;
           }
           const plan = planLotSync({
             position, trades, lotSize,

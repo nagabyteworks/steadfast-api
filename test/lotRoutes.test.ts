@@ -8,7 +8,7 @@ import axios from "./helpers/axios.js";
 import { createFlattradeRouter } from "../src/routes/flattrade.js";
 import { createLotLedger } from "../src/stores/lotLedger.js";
 import { createRiskStore } from "../src/stores/riskStore.js";
-import { effectiveLotLevels, lotRevision, planLotSync } from "../src/domain/lotSync.js";
+import { effectiveLotLevels, lotRevision, planLotSync, planMissingProtectedLots } from "../src/domain/lotSync.js";
 
 const tsym = "NIFTY01DEC26C26150";
 const position = { tsym, exch: "NFO", prd: "M", netqty: "150", netavgprc: "100", ls: "75", lp: "100" };
@@ -51,6 +51,43 @@ test("lot planning splits an order into contract lots and trims broker-side exit
   });
   assert.deepEqual(carriedForward.lots.map((lot) => [lot.lotId, lot.remainingQuantity]).slice(-1),
     [[`${tsym}:legacy:L1`, 75]]);
+});
+
+test("discovers missing protected groups only from a complete, unambiguous current lifecycle", () => {
+  const position60 = { ...position, netqty: "60", daybuyqty: "80", daysellqty: "20", cfbuyqty: "0", cfsellqty: "0" };
+  const fill = (orderId, fillId, side, quantity, time) => ({
+    tsym, exch: "NFO", prd: "M", trantype: side, norenordno: orderId,
+    flid: fillId, flqty: String(quantity), flprc: "100", fltm: `01-12-2026 ${time}`,
+  });
+  const executions = [
+    fill("old", "F0", "B", 20, "09:15:00"),
+    fill("old-exit", "F1", "S", 20, "09:16:00"),
+    fill("A", "F2", "B", 20, "09:17:00"),
+    fill("B", "F3", "B", 20, "09:18:00"),
+    fill("C", "F4", "B", 20, "09:19:00"),
+  ];
+  const existing = [{
+    lotId: `${tsym}:A:L1`, positionId: `NFO:M:${tsym}`, entryOrderId: "A",
+    quantity: 20, remainingQuantity: 20, side: "long", status: "OPEN",
+  }];
+  const plan = () => planMissingProtectedLots({
+    position: position60, trades: executions, lotSize: 20, existingLots: existing, tradingDay: "2026-12-01",
+  });
+  assert.deepEqual(plan().map(lot => [lot.entryOrderId, lot.remainingQuantity]), [["B", 20], ["C", 20]]);
+  assert.equal(existing.length, 1);
+  assert.throws(() => planMissingProtectedLots({
+    position: { ...position60, netqty: "40", daysellqty: "40" },
+    trades: [...executions, fill("exit", "F5", "S", 20, "09:20:00")],
+    lotSize: 20, existingLots: existing, tradingDay: "2026-12-01",
+  }), /exit_or_reversal_unallocated/);
+  assert.throws(() => planMissingProtectedLots({
+    position: position60, trades: executions.slice(0, -1), lotSize: 20, existingLots: existing,
+    tradingDay: "2026-12-01",
+  }), /position_history_unverified/);
+  assert.throws(() => planMissingProtectedLots({
+    position: position60, trades: executions, lotSize: 20,
+    existingLots: [{ ...existing[0], entryOrderId: "unknown" }], tradingDay: "2026-12-01",
+  }), /existing_lots_mismatch/);
 });
 
 test("lot exits without an owned confirmed SL-LMT are blocked without submitting market orders", async (t) => {

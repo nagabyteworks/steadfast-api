@@ -207,6 +207,21 @@ function createLotLedger(directory) {
         WHERE account = ? AND lot_id = ?`).get(account || "", lotId);
       return row ? toLot(row) : null;
     },
+    insertMissing(account, newLots) {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        for (const lot of newLots) {
+          if (db.prepare("SELECT 1 FROM lot_position WHERE lot_id = ?").get(lot.lotId)) {
+            throw new Error("Lot identity already exists");
+          }
+          this.save(account, lot);
+        }
+        db.exec("COMMIT");
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+    },
     save(account, lot) {
       const now = Date.now();
       const quantity = Number(lot.quantity);

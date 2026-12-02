@@ -17,7 +17,7 @@ import {
 } from "../domain/lotSync.js";
 import { isFreshQuote } from "../domain/quoteFreshness.js";
 import { entryTrailSettings, type TrailingProtection } from "../services/trailingProtection.js";
-import { asBook, getOrderState } from "../services/reconciliationService.js";
+import { getOrderState } from "../services/reconciliationService.js";
 import { diagnostic } from "../services/diagnostics.js";
 import { apiDirectory } from "../runtimePaths.js";
 import type { StoredCredentials, SymbolStrike } from "../types/domain.js";
@@ -913,7 +913,8 @@ const createFlattradeRouter = (
       return res.status(409).json({ message: "Server target trailing and broker SL-LMT are required for every managed entry" });
     }
     if (restrictedTrading) {
-      if (Object.keys(jData).some((field) => !serverManagedOrderFields.has(field) && !(manualStop && field === "trgprc"))) {
+      if (Object.keys(jData).some((field) => !serverManagedOrderFields.has(field) &&
+          !(manualStop && ["trgprc", "lotSize"].includes(field)))) {
         return res.status(400).json({ message: "Unsupported server-managed order fields" });
       }
       if (!(manualStop ? ["SL-LMT"] : ["MKT", "LMT"]).includes(jData.prctyp)) {
@@ -943,18 +944,19 @@ const createFlattradeRouter = (
       }
 
       let lotSize;
-      try {
-        lotSize = await resolveNfoLotSize(jData.tsym, jData.exch);
-      } catch (error) {
-        console.error("Unable to verify Flattrade NFO lot size", { code: error.code });
-        return res.status(503).json({ message: "Unable to verify contract lot size; order was not sent" });
-      }
-      if (!lotSize) {
-        return res.status(400).json({ message: "Unknown index derivatives contract; order was not sent" });
-      }
-      if (quantity % lotSize !== 0 || (!manualStop && quantity > lotSize * MAX_ORDER_LOTS)) {
-        return res.status(400).json({ message: manualStop ? "Stop quantity must use whole contract lots"
-          : `Server-managed orders must be 1 to ${MAX_ORDER_LOTS} whole contract lots` });
+      if (!manualStop) {
+        try {
+          lotSize = await resolveNfoLotSize(jData.tsym, jData.exch);
+        } catch (error) {
+          console.error("Unable to verify Flattrade NFO lot size", { code: error.code });
+          return res.status(503).json({ message: "Unable to verify contract lot size; order was not sent" });
+        }
+        if (!lotSize) {
+          return res.status(400).json({ message: "Unknown index derivatives contract; order was not sent" });
+        }
+        if (quantity % lotSize !== 0 || quantity > lotSize * MAX_ORDER_LOTS) {
+          return res.status(400).json({ message: `Server-managed orders must be 1 to ${MAX_ORDER_LOTS} whole contract lots` });
+        }
       }
 
       const currentSession = getSession(req);
@@ -967,75 +969,51 @@ const createFlattradeRouter = (
         }
         const submitted: Array<{ orderId: string; quantity: number; operation: string }> = [];
         let requestInFlight = false;
+        let brokerRejection: string | null = null;
         try {
           const request = async (action, fields) => (await axios.post(
             `https://piconnect.flattrade.in/PiConnectAPI/${action}`,
             new URLSearchParams({ jKey, jData: JSON.stringify(fields) }).toString(),
             { timeout: 10000, maxRedirects: 0, headers: { "Content-Type": "application/x-www-form-urlencoded" } }
           )).data;
-          const submit = async () => {
-            const orders = asBook(await request("OrderBook",
-              { uid: currentSession.userid, actid: currentSession.userid }), "OrderBook");
-            const used = new Set<string>();
-            let remaining = quantity;
-            while (remaining > 0) {
-              if (getSession(req)?.usersession !== jKey) throw new Error("Broker session changed; stop order was not sent");
-              const chunk = Math.min(remaining, Number(lotSize) * MAX_ORDER_LOTS);
-              const managed = protection?.stops.list(jData.tsym).filter(row =>
-                !used.has(row.orderId) && row.account === currentSession.userid && row.exchange === jData.exch && row.product === jData.prd &&
-                (row.side === "long" ? "S" : "B") === jData.trantype && row.quantity === chunk) ?? [];
-              if (managed.some(row => row.pending || row.state === "uncertain")) {
-                throw Object.assign(new Error("An existing matching stop is unconfirmed. Check broker status before retrying."), { status: 409 });
-              }
-              const matching = orders.find(order => order.tsym === jData.tsym && order.exch === jData.exch &&
-                order.prd === jData.prd && order.trantype === jData.trantype && order.prctyp === "SL-LMT" &&
-                Number(order.qty) === chunk && Number(order.fillshares ?? 0) === 0 &&
-                String(order.status).toUpperCase().replace(/[_ -]/g, "") === "TRIGGERPENDING" &&
-                typeof order.norenordno === "string" && order.norenordno && !used.has(order.norenordno));
-              const owned = matching && managed.find(row => row.orderId === matching.norenordno);
-              let orderId: string;
-              if (owned) {
-                const updated = await protection.stops.edit(owned, { trigger, limit });
-                orderId = updated.orderId;
-              } else {
-                const fields = matching ? {
-                  uid: currentSession.userid, exch: jData.exch, tsym: encodeSymbol(jData.tsym),
-                  norenordno: matching.norenordno, qty: String(chunk), prctyp: "SL-LMT",
-                  prc: limit.toFixed(2), trgprc: trigger.toFixed(2), ret: "DAY",
-                } : {
-                  ...jData, uid: currentSession.userid, actid: currentSession.userid,
-                  tsym: encodeSymbol(jData.tsym), qty: String(chunk), prc: limit.toFixed(2),
-                  trgprc: trigger.toFixed(2), remarks: `sms${randomUUID().replace(/-/g, "").slice(0, 16)}`,
-                };
-                requestInFlight = true;
-                const result = await request(matching ? "ModifyOrder" : "PlaceOrder", fields);
-                const acknowledgedId = matching ? result?.result ?? result?.norenordno : result?.norenordno;
-                if (result?.stat !== "Ok" || typeof acknowledgedId !== "string" || !acknowledgedId ||
-                    matching && acknowledgedId !== matching.norenordno) {
-                  if (result?.stat === "Not_Ok" && typeof result.emsg === "string" && result.emsg.trim() &&
-                      !result.norenordno && !result.result) {
-                    requestInFlight = false;
-                    if (!submitted.length) return res.json(result);
-                  }
-                  throw new Error("Stop order acknowledgement is missing or rejected");
-                }
+          const hintedLotSize = Number(jData.lotSize);
+          const chunkLimit = Number.isSafeInteger(hintedLotSize) && hintedLotSize > 0
+            ? hintedLotSize * MAX_ORDER_LOTS : quantity;
+          let remaining = quantity;
+          while (remaining > 0) {
+            if (getSession(req)?.usersession !== jKey) throw Object.assign(new Error("Broker session changed; order was not sent"), { status: 401 });
+            const chunk = Math.min(remaining, chunkLimit);
+            const fields = {
+              uid: currentSession.userid, actid: currentSession.userid, exch: jData.exch,
+              tsym: encodeSymbol(jData.tsym), prd: jData.prd, trantype: jData.trantype,
+              prctyp: "SL-LMT", ret: "DAY", ordersource: "API", qty: String(chunk),
+              prc: limit.toFixed(2), trgprc: trigger.toFixed(2),
+              remarks: `sms${randomUUID().replace(/-/g, "").slice(0, 16)}`,
+            };
+            requestInFlight = true;
+            const result = await request("PlaceOrder", fields);
+            if (result?.stat !== "Ok" || typeof result.norenordno !== "string" || !result.norenordno.trim()) {
+              if (result?.stat === "Not_Ok" && typeof result.emsg === "string" && result.emsg.trim() && !result.norenordno) {
                 requestInFlight = false;
-                orderId = acknowledgedId;
+                brokerRejection = result.emsg.trim();
+                if (!submitted.length) return res.json(result);
               }
-              used.add(orderId);
-              submitted.push({ orderId, quantity: chunk, operation: matching ? "updated" : "created" });
-              remaining -= chunk;
+              throw new Error("Stop order acknowledgement is missing or rejected");
             }
-            return res.json({ stat: "Ok", norenordno: submitted[0].orderId, orders: submitted });
-          };
-          return protection ? await protection.exclusive(jData.tsym, submit) : await submit();
+            requestInFlight = false;
+            submitted.push({ orderId: result.norenordno, quantity: chunk, operation: "created" });
+            remaining -= chunk;
+          }
+          return res.json({ stat: "Ok", norenordno: submitted[0].orderId, orders: submitted });
         } catch (error) {
           console.error("Manual SL-LMT submission failed", { code: error.code, status: error.response?.status });
           return res.status(error.status || 502).json({
-            message: submitted.length ? "Some stop orders were submitted. Check broker status before retrying."
+            message: submitted.length ? `Some stop orders were submitted.${brokerRejection
+              ? ` Broker rejected the remaining quantity: ${brokerRejection}.` : ""} Check broker status before retrying.`
               : error.status ? error.message : requestInFlight
                 ? "Stop order status is uncertain. Check broker status before retrying."
-                : "Cannot verify existing stop orders; order was not sent",
+                : "Unable to send the stop order",
+            orders: submitted,
           });
         } finally {
           if (reconciliationService) void reconciliationService.requestNow("manual_stop_order");

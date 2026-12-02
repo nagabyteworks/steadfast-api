@@ -170,7 +170,7 @@ test("manual exits need no stop but validate current position side, quantity and
   assert.equal(f.writes.length, 1);
 });
 
-test("manual SL-LMT creates without a lot ledger and updates matching pending stops", async t => {
+test("manual SL-LMT always places a fresh order and leaves matching stops unchanged", async t => {
   const f = fixture(t);
   const body = { exch: "NFO", tsym: symbol, prd: "M", trantype: "S", prctyp: "SL-LMT",
     prc: "89.50", trgprc: "90", ret: "DAY", qty: "150" };
@@ -180,73 +180,77 @@ test("manual SL-LMT creates without a lot ledger and updates matching pending st
   assert.equal(f.lots.listBySymbol(session.userid, symbol).length, 0);
   const update = await f.request("POST", "/stopOrder", { ...body, trgprc: "95", prc: "94.50" });
   assert.equal(update.status, 200);
-  assert.equal(update.body.orders[0].operation, "updated");
-  assert.equal(f.writes.at(-1).action, "ModifyOrder");
-  assert.equal(f.orders.length, 1);
-  assert.equal(f.orders[0].trgprc, "95.00");
-  assert.equal(f.orders[0].prc, "94.50");
+  assert.equal(update.body.orders[0].operation, "created");
+  assert.equal(f.writes.at(-1).action, "PlaceOrder");
+  assert.equal(f.orders.length, 2);
+  assert.equal(f.orders[0].trgprc, "90.00");
+  assert.equal(f.orders[0].prc, "89.50");
+  assert.equal(f.orders[1].trgprc, "95.00");
   assert.equal((await f.request("POST", "/stopOrder", { ...body, prc: "91" })).status, 400);
   const unmatched = await f.request("POST", "/stopOrder", { ...body, qty: "75" });
   assert.equal(unmatched.body.orders[0].operation, "created");
-  assert.equal(f.orders.length, 2);
+  assert.equal(f.orders.length, 3);
 });
 
-test("manual SL-LMT splits larger lot counts and updates distinct matching orders", async t => {
+test("manual SL-LMT splits larger lot counts using the captured lot size without modifying prior orders", async t => {
   const f = fixture(t);
   const body = { exch: "NFO", tsym: symbol, prd: "M", trantype: "B", prctyp: "SL-LMT",
-    prc: "111", trgprc: "110", ret: "DAY", qty: "1650" };
+    prc: "111", trgprc: "110", ret: "DAY", qty: "1650", lotSize: "75" };
   const placed = await f.request("POST", "/stopOrder", body);
   assert.equal(placed.status, 200);
   assert.deepEqual(placed.body.orders.map(order => order.quantity), [750, 750, 150]);
   const updated = await f.request("POST", "/stopOrder", { ...body, prc: "116", trgprc: "115" });
   assert.equal(updated.status, 200);
   assert.equal(new Set(updated.body.orders.map(order => order.orderId)).size, 3);
-  assert.equal(f.orders.length, 3);
-  assert.ok(f.orders.every(order => order.trgprc === "115.00"));
+  assert.equal(f.orders.length, 6);
+  assert.ok(f.orders.slice(0, 3).every(order => order.trgprc === "110.00"));
+  assert.ok(f.orders.slice(3).every(order => order.trgprc === "115.00"));
+  assert.ok(f.orders.every(order => !("lotSize" in order)));
 });
 
-test("manual SL-LMT updates owned protection through the recorded stop lifecycle", async t => {
+test("manual SL-LMT does not change owned protection or its recorded lifecycle", async t => {
   const f = fixture(t);
   await f.entry();
+  const originalStops = structuredClone(f.protection.stops.list(symbol));
+  const originalOrder = structuredClone(f.orders[1]);
   const result = await f.request("POST", "/stopOrder", {
     exch: "NFO", tsym: symbol, prd: "M", trantype: "S", prctyp: "SL-LMT",
     prc: "94.50", trgprc: "95", ret: "DAY", qty: "150",
   });
   assert.equal(result.status, 200);
-  assert.equal(f.orders.length, 2);
-  assert.equal(f.protection.stops.list(symbol)[0].pending.edit.trigger, 95);
-  await f.cycle();
-  assert.equal(f.protection.stops.list(symbol)[0].trigger, 95);
-  assert.equal(f.protection.stops.list(symbol)[0].limit, 94.5);
-  assert.equal(f.orders[1].trgprc, "95.00");
-  assert.equal(f.orders[1].prc, "94.50");
+  assert.equal(f.orders.length, 3);
+  assert.deepEqual(f.protection.stops.list(symbol), originalStops);
+  assert.deepEqual(f.orders[1], originalOrder);
+  assert.equal(f.orders[2].trgprc, "95.00");
 });
 
-test("manual SL-LMT accepts a confirmed empty book but not an unavailable book", async t => {
+test("manual SL-LMT never reads OrderBook or requires the contract CSV", async t => {
   const f = fixture(t);
   const original = axios.post;
-  let message = "No Data";
-  axios.post = async (url, body, config) => url.endsWith("/OrderBook")
-    ? { status: 200, data: { stat: "Not_Ok", emsg: message } }
-    : original(url, body, config);
+  let bookReads = 0;
+  axios.post = async (url, body, config) => {
+    if (url.endsWith("/OrderBook")) {
+      bookReads++;
+      throw new Error("OrderBook unavailable");
+    }
+    return original(url, body, config);
+  };
   const body = { exch: "NFO", tsym: symbol, prd: "M", trantype: "S", prctyp: "SL-LMT",
     prc: "89", trgprc: "90", ret: "DAY", qty: "75" };
   assert.equal((await f.request("POST", "/stopOrder", body)).status, 200);
-  message = "Session expired";
-  const failed = await f.request("POST", "/stopOrder", body);
-  assert.equal(failed.status, 502);
-  assert.match(failed.body.message, /not sent/);
-  assert.equal(f.writes.length, 1);
+  assert.equal((await f.request("POST", "/stopOrder", { ...body, tsym: "NIFTY30DEC99C99999" })).status, 200);
+  assert.equal(bookReads, 0);
+  assert.equal(f.writes.length, 2);
 });
 
-test("manual SL-LMT does not duplicate an unconfirmed owned stop or retry a missing acknowledgement", async t => {
+test("manual SL-LMT can submit alongside an unconfirmed owned stop but never retries an ambiguous acknowledgement", async t => {
   const f = fixture(t);
   await f.entry();
   await f.protection.stops.edit(f.protection.stops.list(symbol)[0], { trigger: 95 });
   const body = { exch: "NFO", tsym: symbol, prd: "M", trantype: "S", prctyp: "SL-LMT",
     prc: "94", trgprc: "95", ret: "DAY", qty: "150" };
-  assert.equal((await f.request("POST", "/stopOrder", body)).status, 409);
-  assert.equal(f.orders.length, 2);
+  assert.equal((await f.request("POST", "/stopOrder", body)).status, 200);
+  assert.equal(f.orders.length, 3);
   const original = axios.post;
   axios.post = async (url, fields, config) => {
     const response = await original(url, fields, config);
@@ -255,7 +259,36 @@ test("manual SL-LMT does not duplicate an unconfirmed owned stop or retry a miss
   const uncertain = await f.request("POST", "/stopOrder", { ...body, qty: "75" });
   assert.equal(uncertain.status, 502);
   assert.match(uncertain.body.message, /uncertain/);
-  assert.equal(f.orders.length, 3);
+  assert.equal(f.orders.length, 4);
+});
+
+test("manual SL-LMT surfaces broker rejection and reports partial totals without retrying", async t => {
+  const f = fixture(t);
+  const original = axios.post;
+  let placeCalls = 0;
+  let acceptFirst = false;
+  axios.post = async (url, fields, config) => {
+    if (url.endsWith("/PlaceOrder")) {
+      placeCalls++;
+      if (!acceptFirst || placeCalls > 1) return { status: 200, data: { stat: "Not_Ok", emsg: "Insufficient margin" } };
+    }
+    return original(url, fields, config);
+  };
+  const body = { exch: "NFO", tsym: symbol, prd: "M", trantype: "S", prctyp: "SL-LMT",
+    prc: "89", trgprc: "90", ret: "DAY", qty: "1650", lotSize: "75" };
+  const rejected = await f.request("POST", "/stopOrder", body);
+  assert.equal(rejected.body.emsg, "Insufficient margin");
+  assert.equal(placeCalls, 1);
+  assert.equal(f.orders.length, 0);
+  acceptFirst = true;
+  placeCalls = 0;
+  const partial = await f.request("POST", "/stopOrder", body);
+  assert.equal(partial.status, 502);
+  assert.match(partial.body.message, /Some stop orders.*submitted/);
+  assert.match(partial.body.message, /Insufficient margin/);
+  assert.deepEqual(partial.body.orders.map(order => order.quantity), [750]);
+  assert.equal(placeCalls, 2);
+  assert.equal(f.orders.length, 1);
 });
 
 test("lot sync discovers later entry groups without changing an owned stop", async t => {

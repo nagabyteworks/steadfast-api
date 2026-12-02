@@ -12,12 +12,13 @@ export interface BrokerStopSpec {
   side: PositionSide;
   quantity: number;
   trigger: number;
+  limit?: number | null;
   target: number | null;
   step: number | null;
   tick: number;
 }
 
-export type StopEdit = Partial<Pick<BrokerStopSpec, "quantity" | "trigger" | "target" | "step">>;
+export type StopEdit = Partial<Pick<BrokerStopSpec, "quantity" | "trigger" | "limit" | "target" | "step">>;
 export interface StopOrderObservation {
   orderId: string;
   tsym: string;

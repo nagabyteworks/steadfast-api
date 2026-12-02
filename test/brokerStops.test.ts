@@ -91,6 +91,22 @@ test("short milestones and marketable buy exit use tick-aligned prices on the or
   assert.equal((await stops.observe([snapshot(advanced)]))[0].state, "exiting");
 });
 
+test("custom manual stop limits persist after confirmation and subsequent milestones restore the default offset", async t => {
+  const { stops, calls, ready, options } = fixture(t);
+  const armed = await ready();
+  await assert.rejects(stops.edit(armed, { limit: 91 }), /correct side/);
+  await assert.rejects(stops.edit(armed, { limit: 88.51 }), /tick aligned/);
+  await stops.edit(armed, { limit: 88.5 });
+  assert.equal(calls[1].fields.prc, "88.50", "a price-only change must modify the order");
+  const restarted = createBrokerStops(options);
+  const [confirmed] = await restarted.observe([snapshot(armed, { price: 88.5 })]);
+  assert.equal(confirmed.limit, 88.5);
+  await restarted.advance(confirmed, 120);
+  assert.equal(calls[2].fields.prc, "119.00");
+  const [advanced] = await restarted.observe([snapshot(armed, { triggerPrice: 120, price: 119 })]);
+  assert.equal(advanced.limit, null);
+});
+
 test("blocks invalid terms, gates submission, and excludes overlapping lot/aggregate claims", async t => {
   const { stops, calls, disableTrading } = fixture(t);
   for (const edit of [{ trigger: 0.9 }, { tick: undefined }, { tick: 0.001 }, { tick: 0.3 },

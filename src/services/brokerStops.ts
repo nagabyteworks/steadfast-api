@@ -36,6 +36,12 @@ const exactPaise = (value: number) => positive(value) && Number.isSafeInteger(pa
 
 function stopLimit(row: BrokerStopSpec & { tick: number }) {
   const unit = paise(row.tick);
+  if (row.limit != null) {
+    if (!exactPaise(row.limit) || paise(row.limit) % unit !== 0 || sign(row) * (row.trigger - row.limit) < 0) {
+      throw stopError(400, "Stop limit must be positive, tick aligned and on the correct side of the trigger");
+    }
+    return row.limit;
+  }
   const raw = paise(row.trigger) - sign(row) * 100;
   const tickCount = row.side === "long" ? Math.floor(raw / unit) : Math.ceil(raw / unit);
   if (tickCount <= 0) throw stopError(400, "A positive tick-aligned stop limit one rupee beyond the trigger is required");
@@ -289,12 +295,15 @@ export function createBrokerStops({
   async function edit(ref: BrokerStopRow, changes: StopEdit) {
     const row = actionable(ref);
     const edit: StopEdit = {};
-    for (const key of ["quantity", "trigger", "target", "step"] as const) {
+    for (const key of ["quantity", "trigger", "limit", "target", "step"] as const) {
       if (Object.hasOwn(changes, key)) edit[key] = changes[key];
     }
+    if (Object.hasOwn(edit, "trigger") && !Object.hasOwn(edit, "limit")) edit.limit = null;
     const wanted = { ...row, ...edit };
     validate(wanted);
-    if (row.trigger === wanted.trigger && row.quantity === wanted.quantity) return touch(patch(row, edit), fresh.get(row.id).at);
+    if (row.trigger === wanted.trigger && row.quantity === wanted.quantity && stopLimit(row) === stopLimit(wanted)) {
+      return touch(patch(row, edit), fresh.get(row.id).at);
+    }
     const session = sessionFor(row.account);
     const claimed = patch(row, { state: "modifying", pending: { kind: "edit", since: Date.now(), edit } });
     return send(claimed, "ModifyOrder", orderFields(row, false, wanted.quantity, stopLimit(wanted), wanted.trigger), session);

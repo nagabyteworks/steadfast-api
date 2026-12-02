@@ -86,12 +86,14 @@ test("lot routes register with the production stores and retain trading gates", 
     null, "production", true, riskStore, null, lotLedger);
   assert.equal((await dispatch(managed, "POST", "/lots/test/exit")).status, 403);
   assert.equal((await dispatch(managed, "POST", "/exitOrder")).status, 403);
+  assert.equal((await dispatch(managed, "POST", "/stopOrder")).status, 403);
   await assert.rejects(dispatch(managed, "POST", "/lots/test/trigger"), /No route handled/);
   process.env.TRADING_ENABLED = "true";
   const legacy = createFlattradeRouter(credentials, internalToken, async () => {}, undefined,
     null, "development", false, null, null, lotLedger);
   assert.equal((await dispatch(legacy, "POST", "/lots/test/exit")).status, 403);
   assert.equal((await dispatch(legacy, "POST", "/exitOrder")).status, 403);
+  assert.equal((await dispatch(legacy, "POST", "/stopOrder")).status, 403);
   await assert.rejects(dispatch(legacy, "POST", "/lots/test/trigger"), /No route handled/);
 });
 

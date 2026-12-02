@@ -170,6 +170,93 @@ test("manual exits need no stop but validate current position side, quantity and
   assert.equal(f.writes.length, 1);
 });
 
+test("manual SL-LMT uses the working limit-order wire format with explicit stop prices", async t => {
+  const f = fixture(t);
+  f.positions.push({ ...bookPosition });
+  const original = axios.post;
+  const payloads: string[] = [];
+  axios.post = async (url, payload, config) => {
+    if (url.endsWith("/PlaceOrder")) payloads.push(payload);
+    return original(url, payload, config);
+  };
+  const body = { exch: "NFO", tsym: symbol, prd: "M", trantype: "S",
+    prc: "89", ret: "DAY", qty: "75" };
+  assert.equal((await f.request("POST", "/exitOrder", { ...body, prctyp: "LMT" })).status, 200);
+  const stop = await f.request("POST", "/stopOrder", {
+    ...body, tsym: "TEST & OPTION+CE", prctyp: "SL-LMT", trgprc: "90", lotSize: "75",
+  });
+  assert.equal(stop.status, 200);
+  assert.equal(payloads.length, 2);
+  for (const payload of payloads) {
+    assert.ok(payload.startsWith('jData={"'), "use the same literal JSON envelope as working limit orders");
+    assert.ok(payload.endsWith(`&jKey=${session.usersession}`));
+  }
+  const brokerOrder = JSON.parse(payloads[1].slice("jData=".length).split("&jKey=")[0]);
+  assert.equal(brokerOrder.tsym, "TEST+%26+OPTION%2BCE");
+  assert.equal(brokerOrder.prctyp, "SL-LMT");
+  assert.equal(brokerOrder.trantype, "S");
+  assert.equal(brokerOrder.trgprc, "90.00");
+  assert.equal(brokerOrder.prc, "89.00");
+  assert.equal(brokerOrder.uid, session.userid);
+  assert.equal(brokerOrder.actid, session.userid);
+  assert.equal("lotSize" in brokerOrder, false);
+});
+
+test("manual SL-LMT surfaces HTTP 400 broker rejection instead of uncertainty without retrying", async t => {
+  const f = fixture(t);
+  const original = axios.post;
+  let submissions = 0;
+  let rejectRemaining = false;
+  axios.post = async (url, payload, config) => {
+    if (url.endsWith("/PlaceOrder")) {
+      submissions++;
+      if (!rejectRemaining || submissions > 1) {
+        throw Object.assign(new Error("Request failed with status code 400"), {
+          response: { status: 400, data: { stat: "Not_Ok", emsg: `Invalid input ${session.usersession}` } },
+        });
+      }
+    }
+    return original(url, payload, config);
+  };
+  const body = { exch: "NFO", tsym: symbol, prd: "M", trantype: "S", prctyp: "SL-LMT",
+    prc: "89", trgprc: "90", ret: "DAY", qty: "1650", lotSize: "75" };
+  const rejected = await f.request("POST", "/stopOrder", body);
+  assert.equal(rejected.body.stat, "Not_Ok");
+  assert.equal(rejected.body.emsg, "Invalid input [redacted]");
+  assert.equal(submissions, 1);
+  assert.equal(f.orders.length, 0);
+  submissions = 0;
+  rejectRemaining = true;
+  const partial = await f.request("POST", "/stopOrder", body);
+  assert.equal(partial.status, 502);
+  assert.match(partial.body.message, /Broker rejected the remaining quantity: Invalid input \[redacted\]/);
+  assert.equal(partial.body.message.includes(session.usersession), false);
+  assert.deepEqual(partial.body.orders.map(order => order.quantity), [750]);
+  assert.equal(submissions, 2);
+});
+
+test("manual SL-LMT retains uncertainty for timeouts and HTTP 500 responses without retrying", async t => {
+  const f = fixture(t);
+  let submissions = 0;
+  const body = { exch: "NFO", tsym: symbol, prd: "M", trantype: "S", prctyp: "SL-LMT",
+    prc: "89", trgprc: "90", ret: "DAY", qty: "75" };
+  for (const error of [
+    Object.assign(new Error("Timeout"), { code: "ECONNABORTED" }),
+    Object.assign(new Error("Server failure"), {
+      response: { status: 500, data: { stat: "Not_Ok", emsg: "Invalid input" } },
+    }),
+    Object.assign(new Error("Bad response"), {
+      response: { status: 400, data: { stat: "Not_Ok", emsg: "Invalid input", norenordno: "possible-order" } },
+    }),
+  ]) {
+    axios.post = async () => { submissions++; throw error; };
+    const result = await f.request("POST", "/stopOrder", body);
+    assert.equal(result.status, 502);
+    assert.match(result.body.message, /uncertain/);
+  }
+  assert.equal(submissions, 3);
+});
+
 test("manual SL-LMT always places a fresh order and leaves matching stops unchanged", async t => {
   const f = fixture(t);
   const body = { exch: "NFO", tsym: symbol, prd: "M", trantype: "S", prctyp: "SL-LMT",

@@ -33,6 +33,8 @@ const serverManagedOrderFields = new Set([
 const lotSizeFiles = { NFO: "Nfo_Index_Derivatives.csv", BFO: "Bfo_Index_Derivatives.csv" };
 const encodeSymbol = (symbol) => encodeURIComponent(symbol).replace(/%20/g, "+")
   .replace(/[!'()*]/g, (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
+const orderPayload = (fields: Record<string, unknown>, sessionKey: string) =>
+  `jData=${JSON.stringify(fields)}&jKey=${sessionKey}`;
 const readNfoLotSize = (tradingSymbol, exchange = "NFO") => new Promise((resolve, reject) => {
   const filePath = path.join(apiDirectory, "symbols", lotSizeFiles[exchange]);
   const source = fs.createReadStream(filePath);
@@ -961,6 +963,11 @@ const createFlattradeRouter = (
 
       const currentSession = getSession(req);
       if (manualStop) {
+        if (typeof jKey !== "string" || /[&\r\n]/.test(jKey) ||
+            typeof currentSession.userid !== "string" || !currentSession.userid ||
+            /[&\r\n]/.test(currentSession.userid)) {
+          return res.status(503).json({ message: "Invalid broker session; order was not sent" });
+        }
         const trigger = Number(jData.trgprc);
         const limit = Number(jData.prc);
         if (!/^\d+(?:\.\d+)?$/.test(String(jData.trgprc)) || !Number.isFinite(trigger) || trigger <= 0 ||
@@ -971,11 +978,23 @@ const createFlattradeRouter = (
         let requestInFlight = false;
         let brokerRejection: string | null = null;
         try {
-          const request = async (action, fields) => (await axios.post(
-            `https://piconnect.flattrade.in/PiConnectAPI/${action}`,
-            new URLSearchParams({ jKey, jData: JSON.stringify(fields) }).toString(),
-            { timeout: 10000, maxRedirects: 0, headers: { "Content-Type": "application/x-www-form-urlencoded" } }
-          )).data;
+          const request = async (fields: Record<string, string>) => {
+            try {
+              return (await axios.post(
+                "https://piconnect.flattrade.in/PiConnectAPI/PlaceOrder",
+                orderPayload(fields, jKey),
+                { timeout: 10000, maxRedirects: 0, headers: { "Content-Type": "application/x-www-form-urlencoded" } }
+              )).data;
+            } catch (error) {
+              const response = error.response;
+              const data = response?.data;
+              if (response?.status >= 400 && response.status < 500 && data?.stat === "Not_Ok" &&
+                  typeof data.emsg === "string" && data.emsg.trim() && !data.norenordno && !data.result) {
+                return { stat: "Not_Ok", emsg: data.emsg.split(jKey).join("[redacted]").slice(0, 500) };
+              }
+              throw error;
+            }
+          };
           const hintedLotSize = Number(jData.lotSize);
           const chunkLimit = Number.isSafeInteger(hintedLotSize) && hintedLotSize > 0
             ? hintedLotSize * MAX_ORDER_LOTS : quantity;
@@ -991,12 +1010,12 @@ const createFlattradeRouter = (
               remarks: `sms${randomUUID().replace(/-/g, "").slice(0, 16)}`,
             };
             requestInFlight = true;
-            const result = await request("PlaceOrder", fields);
+            const result = await request(fields);
             if (result?.stat !== "Ok" || typeof result.norenordno !== "string" || !result.norenordno.trim()) {
               if (result?.stat === "Not_Ok" && typeof result.emsg === "string" && result.emsg.trim() && !result.norenordno) {
                 requestInFlight = false;
-                brokerRejection = result.emsg.trim();
-                if (!submitted.length) return res.json(result);
+                brokerRejection = result.emsg.trim().split(jKey).join("[redacted]").slice(0, 500);
+                if (!submitted.length) return res.json({ stat: "Not_Ok", emsg: brokerRejection });
               }
               throw new Error("Stop order acknowledgement is missing or rejected");
             }
@@ -1065,13 +1084,13 @@ const createFlattradeRouter = (
       return res.status(503).json({ message: "Invalid broker session; order was not sent" });
     }
     const brokerOrder = restrictedTrading
-      ? { ...jData, tsym: encodeURIComponent(jData.tsym).replace(/%20/g, "+").replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`) }
+      ? { ...jData, tsym: encodeSymbol(jData.tsym) }
       : jData;
     const entryTag = trailSettings ? `ste${randomUUID().replace(/-/g, "").slice(0, 16)}` : null;
     if (entryTag) brokerOrder.remarks = entryTag;
     if (manualExit) brokerOrder.remarks = `smx${randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const payload = restrictedTrading
-      ? `jData=${JSON.stringify(brokerOrder)}&jKey=${jKey}`
+      ? orderPayload(brokerOrder, jKey)
       : `jKey=${jKey}&jData=${JSON.stringify(jData)}`;
 
     try {

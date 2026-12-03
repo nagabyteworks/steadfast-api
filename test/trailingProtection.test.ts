@@ -109,6 +109,198 @@ function fixture(t) {
     writes, orders, positions, trades, store, lots, protection };
 }
 
+function addUnprotectedLots(f, side: "long" | "short" = "long") {
+  f.positions.push({ ...bookPosition, ...(side === "short" && { netqty: "-150", daybuyqty: "0", daysellqty: "150" }) });
+  f.orders.push({ ...bookPosition, norenordno: "1", trantype: side === "long" ? "B" : "S", prctyp: "LMT",
+    qty: "150", status: "COMPLETE", fillshares: "150" });
+  f.trades.push({ ...bookPosition, norenordno: "1", flid: "F1", flqty: "150", flprc: "100",
+    fltm: "01-12-2026 09:20:00", trantype: side === "long" ? "B" : "S" });
+  for (let i = 1; i <= 2; i++) f.lots.save(session.userid, {
+    lotId: `${symbol}:1:L${i}`, positionId: `NFO:M:${symbol}`, symbol, exchange: "NFO",
+    productType: "M", side, quantity: 75, remainingQuantity: 75, entryOrderId: "1",
+    entryAveragePrice: 100, status: "OPEN", instrument: "NFO|123", protectionEnabled: false,
+  });
+  return f.lots.listBySymbol(session.userid, symbol);
+}
+
+test("virtual SL is separate from the broker stop and can be removed without cancelling it", async t => {
+  const f = fixture(t);
+  await f.entry();
+  const [lot] = f.lots.listBySymbol(session.userid, symbol);
+  const writes = f.writes.length;
+  assert.equal((await f.request("PATCH", `/lots/${lot.lotId}/virtual-stop`, { value: 85 })).status, 200);
+  assert.deepEqual(f.lots.listBySymbol(session.userid, symbol).map(item => item.virtualStopLoss), [85, 85]);
+  assert.equal((await f.internal("GET", "lots")).body.lots.filter(rule => rule.tsym.startsWith("@virtual:")).length, 0);
+  assert.equal((await f.request("PATCH", `/lots/${lot.lotId}/virtual-stop`, { value: null })).status, 200);
+  assert.deepEqual(f.lots.listBySymbol(session.userid, symbol).map(item => item.virtualStopLoss), [null, null]);
+  assert.equal(f.writes.length, writes);
+  assert.equal(f.orders[1].prctyp, "SL-LMT");
+});
+
+test("virtual SL submits one tracked marketable exit when no broker stop or exit exists", async t => {
+  const f = fixture(t);
+  const [lot] = addUnprotectedLots(f);
+  assert.equal((await f.request("PATCH", `/lots/${lot.lotId}/virtual-stop`, { value: 90 })).status, 200);
+  const rules = (await f.internal("GET", "lots")).body.lots;
+  assert.equal(rules.length, 2);
+  const rule = rules.find(item => item.tsym.endsWith(lot.lotId));
+  const tick = { lotId: rule.tsym, rev: rule.rev, reason: "Stop-loss", ltp: 89, quoteAt: Date.now() };
+  const result = await f.internal("POST", "lots/trigger", tick);
+  assert.equal(result.body.handled, true);
+  assert.deepEqual([f.orders.at(-1).prctyp, f.orders.at(-1).trantype, f.orders.at(-1).qty], ["LMT", "S", "75"]);
+  assert.equal(f.lots.get(session.userid, lot.lotId).status, "EXIT_PENDING");
+  assert.equal((await f.internal("POST", "lots/trigger", tick)).body.handled, false);
+  assert.equal(f.orders.length, 2);
+});
+
+test("virtual SL partial fills reconcile once and block a new broker stop until the exit completes", async t => {
+  const f = fixture(t);
+  const [lot] = addUnprotectedLots(f);
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-stop`, { value: 90 });
+  const [rule] = (await f.internal("GET", "lots")).body.lots;
+  assert.equal((await f.internal("POST", "lots/trigger", {
+    lotId: rule.tsym, rev: rule.rev, reason: "Stop-loss", ltp: 89, quoteAt: Date.now(),
+  })).body.handled, true);
+  const exit = f.orders.at(-1);
+  Object.assign(exit, { status: "PARTIALLY_FILLED", fillshares: "25" });
+  Object.assign(f.positions[0], { netqty: "125", daysellqty: "25" });
+  f.trades.push({ ...bookPosition, norenordno: exit.norenordno, flid: "F2", flqty: "25", flprc: "89",
+    fltm: "01-12-2026 09:25:00", trantype: "S" });
+  await f.cycle();
+  await f.cycle();
+  assert.equal(f.lots.get(session.userid, lot.lotId).remainingQuantity, 50);
+  assert.equal((await f.request("POST", "/placeOrder", {
+    exch: "NFO", tsym: symbol, prd: "M", trantype: "S", prctyp: "SL-LMT",
+    prc: "88", trgprc: "89", ret: "DAY", qty: "75",
+  })).status, 409);
+  Object.assign(exit, { status: "COMPLETE", fillshares: "75" });
+  Object.assign(f.positions[0], { netqty: "75", daysellqty: "75" });
+  f.trades.push({ ...bookPosition, norenordno: exit.norenordno, flid: "F3", flqty: "50", flprc: "91",
+    fltm: "01-12-2026 09:26:00", trantype: "S" });
+  await f.cycle();
+  await f.cycle();
+  assert.equal(f.lots.get(session.userid, lot.lotId).remainingQuantity, 0);
+  assert.ok(Math.abs(f.lots.get(session.userid, lot.lotId).exitAveragePrice - 271 / 3) < 1e-8);
+});
+
+test("an ambiguous broker stop submission keeps virtual SL suspended", async t => {
+  const f = fixture(t);
+  const [lot] = addUnprotectedLots(f);
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-stop`, { value: 90 });
+  const [rule] = (await f.internal("GET", "lots")).body.lots;
+  const original = axios.post;
+  axios.post = async (url, payload, ...rest) => {
+    if (url.endsWith("/PlaceOrder")) throw Object.assign(new Error("timeout"), { code: "ETIMEDOUT" });
+    return original(url, payload, ...rest);
+  };
+  assert.equal((await f.request("POST", "/placeOrder", {
+    exch: "NFO", tsym: symbol, prd: "M", trantype: "S", prctyp: "SL-LMT",
+    prc: "88", trgprc: "89", ret: "DAY", qty: "75",
+  })).status, 502);
+  assert.equal(f.store.hasManualStops(session.userid, symbol), true);
+  assert.equal((await f.internal("POST", "lots/trigger", {
+    lotId: rule.tsym, rev: rule.rev, reason: "Stop-loss", ltp: 89, quoteAt: Date.now(),
+  })).status, 409);
+  assert.equal(f.writes.length, 0);
+});
+
+test("a stale virtual trigger or an external pending stop cannot submit an exit", async t => {
+  const f = fixture(t);
+  const [lot] = addUnprotectedLots(f);
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-stop`, { value: 90 });
+  const [rule] = (await f.internal("GET", "lots")).body.lots;
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-stop`, { value: null });
+  const tick = { lotId: rule.tsym, rev: rule.rev, reason: "Stop-loss", ltp: 89, quoteAt: Date.now() };
+  assert.equal((await f.internal("POST", "lots/trigger", tick)).body.handled, false);
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-stop`, { value: 90 });
+  const [updated] = (await f.internal("GET", "lots")).body.lots;
+  f.orders.push({ ...bookPosition, norenordno: "external", trantype: "S",
+    prctyp: "SL-LMT", qty: "75", status: "TRIGGER_PENDING", fillshares: "0" });
+  assert.equal((await f.internal("POST", "lots/trigger", { ...tick, rev: updated.rev })).status, 409);
+  assert.equal(f.writes.length, 0);
+});
+
+test("short virtual SL exits by buying only after the stop is crossed", async t => {
+  const f = fixture(t);
+  const [lot] = addUnprotectedLots(f, "short");
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-stop`, { value: 110 });
+  const [rule] = (await f.internal("GET", "lots")).body.lots;
+  const tick = { lotId: rule.tsym, rev: rule.rev, reason: "Stop-loss", quoteAt: Date.now() };
+  assert.equal((await f.internal("POST", "lots/trigger", { ...tick, ltp: 109 })).body.handled, false);
+  assert.equal((await f.internal("POST", "lots/trigger", { ...tick, ltp: 111 })).body.handled, true);
+  assert.deepEqual([f.orders.at(-1).trantype, f.orders.at(-1).qty], ["B", "75"]);
+});
+
+test("an uncertain virtual exit stays reserved rather than being submitted twice", async t => {
+  const f = fixture(t);
+  const [lot] = addUnprotectedLots(f);
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-stop`, { value: 90 });
+  const [rule] = (await f.internal("GET", "lots")).body.lots;
+  const original = axios.post;
+  let submissions = 0;
+  axios.post = async (url, payload, ...rest) => {
+    if (url.endsWith("/PlaceOrder")) {
+      submissions++;
+      throw Object.assign(new Error("timeout"), { code: "ETIMEDOUT" });
+    }
+    return original(url, payload, ...rest);
+  };
+  const tick = { lotId: rule.tsym, rev: rule.rev, reason: "Stop-loss", ltp: 89, quoteAt: Date.now() };
+  assert.equal((await f.internal("POST", "lots/trigger", tick)).status, 502);
+  assert.equal(f.lots.get(session.userid, lot.lotId).status, "EXIT_PENDING");
+  assert.equal((await f.internal("POST", "lots/trigger", tick)).body.handled, false);
+  f.orders.push({ ...bookPosition, norenordno: "external", trantype: "S",
+    prctyp: "LMT", qty: "75", status: "OPEN", fillshares: "0" });
+  await f.cycle();
+  assert.equal(f.lots.get(session.userid, lot.lotId).brokerOrderId, null);
+  assert.equal(submissions, 1);
+});
+
+test("an unprotected group can exit a selected contract lot without exiting the whole group", async t => {
+  const f = fixture(t);
+  const [first, second] = addUnprotectedLots(f);
+  const response = await f.request("POST", `/lots/${first.lotId}/exit`, { lots: 1 });
+  assert.equal(response.status, 202);
+  assert.deepEqual([f.orders.at(-1).trantype, f.orders.at(-1).qty], ["S", "75"]);
+  assert.equal(f.lots.get(session.userid, first.lotId).status, "EXIT_PENDING");
+  assert.equal(f.lots.get(session.userid, second.lotId).status, "OPEN");
+  assert.equal((await f.request("POST", `/lots/${first.lotId}/exit`, { lots: 1 })).status, 409);
+  assert.equal(f.writes.length, 1);
+});
+
+test("removing virtual SL does not reactivate an old mirrored broker trigger", async t => {
+  const f = fixture(t);
+  const [lot] = addUnprotectedLots(f);
+  f.lots.updateProtection(session.userid, lot.lotId, { stopLoss: 95, protectionEnabled: true });
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-stop`, { value: 90 });
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-stop`, { value: null });
+  assert.deepEqual((await f.internal("GET", "lots")).body.lots, []);
+});
+
+test("an unconfirmed manual SL-LMT suspends virtual SL without requiring virtual settings", async t => {
+  const f = fixture(t);
+  const [lot] = addUnprotectedLots(f);
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-stop`, { value: 90 });
+  const [rule] = (await f.internal("GET", "lots")).body.lots;
+  const response = await f.request("POST", "/placeOrder", {
+    exch: "NFO", tsym: symbol, prd: "M", trantype: "S", prctyp: "SL-LMT",
+    prc: "88", trgprc: "89", ret: "DAY", qty: "75",
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.body.stat, "Ok");
+  assert.equal(f.store.hasManualStops(session.userid, symbol), true);
+  assert.equal((await f.internal("GET", "lots")).body.lots.length, 0);
+  assert.equal((await f.internal("POST", "lots/trigger", {
+    lotId: rule.tsym, rev: rule.rev, reason: "Stop-loss", ltp: 89, quoteAt: Date.now(),
+  })).status, 409);
+  assert.equal(f.orders.length, 2);
+  f.orders[1].status = "CANCELLED";
+  await f.cycle();
+  await f.cycle();
+  assert.equal(f.store.hasManualStops(session.userid, symbol), false,
+    JSON.stringify({ intents: f.store.manualStopIntents(session.userid), order: f.orders[1] }));
+});
+
 test("entry fill arms one grouped SL-LMT and server target trailing advances it", async t => {
   const f = fixture(t);
   await f.entry();
@@ -603,6 +795,33 @@ test("a rejected short stop permits an emergency buy at the verified ask", async
   assert.deepEqual([f.orders[1].prctyp, f.orders[1].trantype, f.orders[1].prc], ["LMT", "B", "100.05"]);
 });
 
+test("a definitely rejected stop permits an emergency exit for selected group lots", async t => {
+  const f = fixture(t);
+  const original = axios.post;
+  axios.post = async (url, payload, ...rest) => {
+    const data = JSON.parse(new URLSearchParams(payload).get("jData"));
+    if (url.endsWith("/PlaceOrder") && data.prctyp === "SL-LMT") {
+      return { data: { stat: "Not_Ok", emsg: "Invalid input" } };
+    }
+    if (url.endsWith("/GetQuotes")) return { data: depthQuote() };
+    return original(url, payload, ...rest);
+  };
+  await f.entry();
+  const [lot] = f.lots.list(session.userid);
+  assert.equal((await f.request("POST", `/lots/${lot.lotId}/exit`, { lots: 1 })).status, 202);
+  assert.deepEqual([f.orders[1].qty, f.orders[1].prc], ["75", "99.95"]);
+  Object.assign(f.orders[1], { status: "COMPLETE", fillshares: "75" });
+  Object.assign(f.positions[0], { netqty: "75", daysellqty: "75" });
+  f.trades.push({ ...bookPosition, norenordno: "2", flid: "F2", flqty: "75", flprc: "99.95",
+    fltm: "01-12-2026 09:21:00", trantype: "S" });
+  await f.cycle();
+  await f.cycle();
+  assert.equal(f.lots.list(session.userid).reduce((sum, item) => sum + item.remainingQuantity, 0), 75);
+  const remaining = f.lots.list(session.userid).find(item => item.remainingQuantity > 0);
+  assert.equal((await f.request("POST", `/lots/${remaining.lotId}/exit`, {})).status, 202);
+  assert.equal(f.orders[2].qty, "75");
+});
+
 test("an unattributed broker exit fill blocks an emergency exit", async t => {
   const f = fixture(t);
   const original = axios.post;
@@ -795,6 +1014,33 @@ test("exiting a displayed group converts its single SL-LMT and closes every memb
   await f.cycle();
   assert.deepEqual(f.lots.listBySymbol(session.userid, symbol).map(item => item.remainingQuantity), [0, 0]);
   assert.equal(f.orders.length, 2);
+});
+
+test("partial group exit confirms reduced broker protection before submitting and allocates fills to group lots", async t => {
+  const f = fixture(t);
+  await f.entry(375);
+  const [lot] = f.lots.listBySymbol(session.userid, symbol);
+  const [stop] = f.protection.stops.list(symbol);
+  const order = f.orders.find(o => o.norenordno === stop.orderId);
+  const before = f.writes.length;
+  assert.equal((await f.request("POST", `/lots/${lot.lotId}/exit`, { lots: 6 })).status, 400);
+  assert.equal(f.writes.length, before);
+  assert.equal((await f.request("POST", `/lots/${lot.lotId}/exit`, { lots: 2 })).status, 202);
+  assert.deepEqual([order.prctyp, order.qty], ["SL-LMT", "225"]);
+  assert.equal(f.orders.length, 2, "a broker acknowledgement alone does not submit the exit");
+  await f.cycle();
+  await f.cycle();
+  const child = f.orders.find(o => o.norenordno !== stop.orderId && o.prctyp === "LMT" && o.trantype === "S");
+  assert.ok(child, "the exit is submitted after the reduced protection is observed");
+  assert.equal(child.qty, "150");
+  Object.assign(child, { status: "COMPLETE", fillshares: "150", avgprc: "105" });
+  Object.assign(f.positions[0], { netqty: "225", daysellqty: "150" });
+  f.trades.push({ ...bookPosition, norenordno: child.norenordno, flid: "F2", flqty: "150", flprc: "105",
+    fltm: "01-12-2026 09:25:00", trantype: "S" });
+  await f.cycle();
+  await f.cycle();
+  assert.equal(f.lots.listBySymbol(session.userid, symbol).reduce((sum, item) => sum + item.remainingQuantity, 0), 225);
+  assert.equal(f.lots.listBySymbol(session.userid, symbol).filter(item => item.remainingQuantity === 0).length, 2);
 });
 
 test("Close All exits one grouped stop and never resubmits an in-progress exit", async t => {

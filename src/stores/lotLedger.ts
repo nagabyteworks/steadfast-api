@@ -8,7 +8,7 @@ const LOT_COLUMNS = `lot_id, position_id, account, symbol, exchange, product_typ
   status, legacy, entry_timestamp, exit_timestamp, protection_enabled, highest_favourable_price,
   trailing_activation_threshold, trailing_distance, trailing_step, trailing_active,
   execution_intent_id, reserved_quantity, broker_order_id, execution_message,
-  protection_state, instrument, monitor, created_at, updated_at`;
+  protection_state, instrument, monitor, virtual_stop_loss, broker_exit_filled, broker_exit_value, created_at, updated_at`;
 
 function createLotLedger(directory) {
   if (!directory || !path.isAbsolute(directory)) {
@@ -57,6 +57,9 @@ function createLotLedger(directory) {
     protection_state TEXT NOT NULL DEFAULT 'OPEN',
     instrument TEXT,
     monitor TEXT NOT NULL DEFAULT 'server',
+    virtual_stop_loss REAL,
+    broker_exit_filled INTEGER NOT NULL DEFAULT 0,
+    broker_exit_value REAL NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   )`);
@@ -74,10 +77,21 @@ function createLotLedger(directory) {
     protection_state: "ALTER TABLE lot_position ADD COLUMN protection_state TEXT NOT NULL DEFAULT 'OPEN'",
     instrument: "ALTER TABLE lot_position ADD COLUMN instrument TEXT",
     monitor: "ALTER TABLE lot_position ADD COLUMN monitor TEXT NOT NULL DEFAULT 'server'",
+    virtual_stop_loss: "ALTER TABLE lot_position ADD COLUMN virtual_stop_loss REAL",
+    broker_exit_filled: "ALTER TABLE lot_position ADD COLUMN broker_exit_filled INTEGER NOT NULL DEFAULT 0",
+    broker_exit_value: "ALTER TABLE lot_position ADD COLUMN broker_exit_value REAL NOT NULL DEFAULT 0",
   };
   const columns = new Set(db.prepare("PRAGMA table_info(lot_position)").all().map((column) => column.name));
   for (const [name, sql] of Object.entries(migrations)) {
     if (!columns.has(name)) db.exec(sql);
+  }
+  if (!columns.has("broker_exit_filled")) {
+    db.exec(`UPDATE lot_position SET broker_exit_filled=quantity-remaining_quantity
+      WHERE broker_order_id IS NOT NULL AND execution_intent_id IS NOT NULL`);
+  }
+  if (!columns.has("broker_exit_value")) {
+    db.exec(`UPDATE lot_position SET broker_exit_value=broker_exit_filled*COALESCE(exit_average_price,0)
+      WHERE broker_order_id IS NOT NULL AND execution_intent_id IS NOT NULL`);
   }
   const selectSymbol = db.prepare(`SELECT ${LOT_COLUMNS} FROM lot_position
     WHERE account = ? AND symbol = ? ORDER BY created_at, lot_id`);
@@ -91,8 +105,8 @@ function createLotLedger(directory) {
     protection_enabled, highest_favourable_price, trailing_activation_threshold,
     trailing_distance, trailing_step, trailing_active, execution_intent_id,
     reserved_quantity, broker_order_id, execution_message, protection_state,
-    instrument, monitor, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    instrument, monitor, virtual_stop_loss, broker_exit_filled, broker_exit_value, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(lot_id) DO UPDATE SET position_id=excluded.position_id,
     quantity=excluded.quantity, remaining_quantity=excluded.remaining_quantity,
     entry_order_id=excluded.entry_order_id, entry_average_price=excluded.entry_average_price,
@@ -115,6 +129,9 @@ function createLotLedger(directory) {
     protection_state=excluded.protection_state,
     instrument=excluded.instrument,
     monitor=excluded.monitor,
+    virtual_stop_loss=excluded.virtual_stop_loss,
+    broker_exit_filled=excluded.broker_exit_filled,
+    broker_exit_value=excluded.broker_exit_value,
     updated_at=excluded.updated_at`);
 
   const toLot = (row) => ({
@@ -153,6 +170,9 @@ function createLotLedger(directory) {
     protectionState: row.protection_state,
     instrument: row.instrument,
     monitor: row.monitor,
+    virtualStopLoss: row.virtual_stop_loss,
+    brokerExitFilled: row.broker_exit_filled,
+    brokerExitValue: row.broker_exit_value,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
@@ -259,6 +279,9 @@ function createLotLedger(directory) {
         lot.protectionState || "OPEN",
         lot.instrument || null,
         lot.monitor === "ui" ? "ui" : "server",
+        lot.virtualStopLoss == null ? null : Number(lot.virtualStopLoss),
+        Number(lot.brokerExitFilled) || 0,
+        Number(lot.brokerExitValue) || 0,
         lot.createdAt || now, now,
       );
       return this.listBySymbol(account, lot.symbol).find((item) => item.lotId === lot.lotId);
@@ -288,7 +311,30 @@ function createLotLedger(directory) {
         WHERE account = ? AND lot_id = ?`).run(...values);
       return result.changes ? this.get(account, lotId) : existing;
     },
-    reserveExit(account, lotId, intentId) {
+    setVirtualStopGroup(account: string, lotId: string, value: number | null) {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const anchor = this.get(account, lotId);
+        if (!anchor || anchor.remainingQuantity <= 0) throw Object.assign(new Error("Active lot not found"), { status: 404 });
+        const members = this.listBySymbol(account, anchor.symbol).filter(lot =>
+          lot.positionId === anchor.positionId && lot.remainingQuantity > 0 &&
+          (anchor.entryOrderId ? lot.entryOrderId === anchor.entryOrderId : lot.lotId === anchor.lotId));
+        if (members.some(lot => lot.executionIntentId || ["EXIT_PENDING", "EXIT_PARTIALLY_FILLED"].includes(lot.status))) {
+          throw Object.assign(new Error("Lot exit is in progress"), { status: 409 });
+        }
+        const update = db.prepare(`UPDATE lot_position SET virtual_stop_loss=?, updated_at=?
+          WHERE account=? AND lot_id=?`);
+        for (const member of members) {
+          update.run(value, Math.max(Date.now(), member.updatedAt + 1), account, member.lotId);
+        }
+        db.exec("COMMIT");
+        return members.map(member => this.get(account, member.lotId));
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+    },
+    reserveExit(account, lotId, intentId, message = "Exit quantity reserved before broker submission") {
       const now = Date.now();
       db.exec("BEGIN IMMEDIATE");
       try {
@@ -302,10 +348,10 @@ function createLotLedger(directory) {
           return { reserved: false, reason: "Lot already has an active exit", lot };
         }
         const quantity = lot.remainingQuantity;
-        const result = db.prepare(`UPDATE lot_position SET reserved_quantity = ?, execution_intent_id = ?,
+        const result = db.prepare(`UPDATE lot_position SET reserved_quantity = ?, broker_exit_filled = 0, broker_exit_value = 0, execution_intent_id = ?,
           status = 'EXIT_PENDING', protection_state = 'EXIT_PENDING', execution_message = ?,
           updated_at = ? WHERE account = ? AND lot_id = ?`)
-          .run(quantity, intentId, "Exit quantity reserved before broker submission", now, account || "", lotId);
+          .run(quantity, intentId, message, now, account || "", lotId);
         db.exec("COMMIT");
         return result.changes ? { reserved: true, quantity, intentId, lot: this.get(account, lotId) }
           : { reserved: false, reason: "Lot reservation changed", lot };
@@ -324,7 +370,7 @@ function createLotLedger(directory) {
     releaseExit(account, lotId, message) {
       const now = Date.now();
       return db.prepare(`UPDATE lot_position SET status = 'OPEN', protection_state = 'PROTECTED',
-        reserved_quantity = 0, execution_intent_id = NULL, broker_order_id = NULL,
+        reserved_quantity = 0, broker_exit_filled = 0, broker_exit_value = 0, execution_intent_id = NULL, broker_order_id = NULL,
         execution_message = ?, updated_at = ? WHERE account = ? AND lot_id = ?`)
         .run(message, now, account || "", lotId).changes > 0;
     },
@@ -351,13 +397,15 @@ function createLotLedger(directory) {
       }
       return db.prepare(`UPDATE lot_position SET remaining_quantity = ?, exit_average_price = ?,
         exit_order_ids = ?,
-        realized_pnl = ?, status = ?, protection_state = ?, reserved_quantity = ?,
+        realized_pnl = ?, status = ?, protection_state = ?, reserved_quantity = ?, broker_exit_filled = ?, broker_exit_value = ?,
         execution_message = ?, exit_timestamp = ?, updated_at = ?
         WHERE account = ? AND lot_id = ?`)
         .run(remaining, newExitAverage, JSON.stringify(previousExitIds),
           realized, nextStatus,
           remaining === 0 ? "CLOSED" : "PROTECTED",
           Math.max(0, lot.reservedQuantity - filledQuantity),
+          lot.brokerExitFilled + (lot.executionIntentId && lot.brokerOrderId ? filledQuantity : 0),
+          lot.brokerExitValue + (lot.executionIntentId && lot.brokerOrderId ? filledQuantity * Number(averageFillPrice) : 0),
           message, remaining === 0 ? now : lot.exitTimestamp,
           now, account || "", lotId).changes > 0;
     },

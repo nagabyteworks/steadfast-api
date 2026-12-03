@@ -91,6 +91,9 @@ function createRiskStore(directory) {
   db.exec(`CREATE TABLE IF NOT EXISTS risk_exit_order (
     account TEXT NOT NULL, tsym TEXT NOT NULL, order_id TEXT NOT NULL, updated_at INTEGER NOT NULL,
     PRIMARY KEY (account, tsym))`);
+  db.exec(`CREATE TABLE IF NOT EXISTS manual_stop_intent (
+    id TEXT PRIMARY KEY, account TEXT NOT NULL, symbol TEXT NOT NULL, exchange TEXT NOT NULL,
+    product TEXT NOT NULL, order_id TEXT, updated_at INTEGER NOT NULL)`);
   db.exec(`CREATE TABLE IF NOT EXISTS broker_order_state (
     account TEXT NOT NULL, order_id TEXT NOT NULL, tsym TEXT NOT NULL, exch TEXT NOT NULL, prd TEXT NOT NULL,
     side TEXT, quantity INTEGER, filled_quantity INTEGER NOT NULL, remaining_quantity INTEGER,
@@ -188,6 +191,23 @@ function createRiskStore(directory) {
 
   return {
     db,
+    beginManualStop(id: string, account: string, symbol: string, exchange: string, product: string) {
+      db.prepare("INSERT INTO manual_stop_intent VALUES (?,?,?,?,?,NULL,?)")
+        .run(id, account, symbol, exchange, product, Date.now());
+    },
+    acknowledgeManualStop(id: string, orderId: string) {
+      db.prepare("UPDATE manual_stop_intent SET order_id=?, updated_at=? WHERE id=?")
+        .run(orderId, Date.now(), id);
+    },
+    clearManualStop(id: string) {
+      db.prepare("DELETE FROM manual_stop_intent WHERE id=?").run(id);
+    },
+    hasManualStops(account: string, symbol: string): boolean {
+      return !!db.prepare("SELECT 1 FROM manual_stop_intent WHERE account=? AND symbol=? LIMIT 1").get(account, symbol);
+    },
+    manualStopIntents(account: string) {
+      return db.prepare("SELECT * FROM manual_stop_intent WHERE account=?").all(account);
+    },
     brokerStopsEnabled(_account: string, _symbol: string): boolean {
       return true;
     },

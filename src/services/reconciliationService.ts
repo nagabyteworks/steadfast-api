@@ -276,6 +276,14 @@ function createReconciliationService({
   const reconcileSnapshot = async ({ positions, orders, trades, snapshotStartedAt }) => {
     const fills = aggregateFills(trades);
     const orderMismatch = checkOrderBooks(orders, fills);
+    if (!orderMismatch) {
+      for (const intent of store.manualStopIntents(account || "")) {
+        if (!intent.order_id || Number(intent.updated_at) > snapshotStartedAt) continue;
+        const order = orders.find(item => item.norenordno === intent.order_id &&
+          item.tsym === intent.symbol && item.exch === intent.exchange && item.prd === intent.product);
+        if (order && getOrderState(order) === "final") store.clearManualStop(String(intent.id));
+      }
+    }
     const summaries = summarizeOrders(orders, fills);
     status.brokerStateUpdates = store.recordBrokerOrders(account || "", summaries);
     const ownedIds = new Set<string>();
@@ -311,7 +319,8 @@ function createReconciliationService({
     if (lotLedger) {
       for (const lot of lotLedger.list(account || "")) {
         if (!lot.brokerOrderId && lot.executionIntentId &&
-            ["EXIT_PENDING", "EXIT_PARTIALLY_FILLED"].includes(lot.status)) {
+            ["EXIT_PENDING", "EXIT_PARTIALLY_FILLED"].includes(lot.status) &&
+            !["Virtual SL exit submission pending", "Group exit submission pending"].includes(lot.executionMessage)) {
           const exitSide = lot.side === "long" ? "S" : "B";
           const matches = orders.filter((item) =>
             item.tsym === lot.symbol && item.exch === lot.exchange &&
@@ -330,11 +339,18 @@ function createReconciliationService({
         const fillQuantity = fills.get(lot.brokerOrderId)?.quantity ?? 0;
         const fillData = fills.get(lot.brokerOrderId);
         const averageFillPrice = fillData?.quantity ? fillData.value / fillData.quantity : null;
-        const alreadyExited = lot.quantity - lot.remainingQuantity;
+        const alreadyExited = lot.executionIntentId
+          ? Number(lot.brokerExitFilled)
+          : lot.quantity - lot.remainingQuantity;
         const fillDelta = Math.max(0, fillQuantity - alreadyExited);
         if (fillDelta > 0 && averageFillPrice != null) {
+          const deltaPrice = lot.executionIntentId
+            ? (fillData.value - Number(lot.brokerExitValue)) / fillDelta : averageFillPrice;
+          if (!Number.isFinite(deltaPrice) || deltaPrice <= 0) {
+            throw new Error("Lot exit execution value disagrees with prior fills");
+          }
           const partial = fillDelta < lot.remainingQuantity;
-          lotLedger.updateExitFill(account || "", lot.lotId, fillDelta, averageFillPrice,
+          lotLedger.updateExitFill(account || "", lot.lotId, fillDelta, deltaPrice,
             partial ? "EXIT_PARTIALLY_FILLED" : "EXIT_COMPLETED",
             `Flattrade execution reconciled: ${fillQuantity} filled at ${averageFillPrice.toFixed(4)}`);
         } else if (state === "final" &&

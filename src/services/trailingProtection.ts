@@ -41,8 +41,10 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
     const current = ctx.orders.find(o => o.norenordno === row.orderId);
     const lotId = row.partial.selectedLotId;
     const selected = lotId ? lots.get(account, lotId) as ManagedLot | null : null;
-    const groupQuantity = row.groupId && selected
-      ? groupMembers(selected).reduce((sum, lot) => sum + lot.remainingQuantity, 0)
+    const anchor = row.groupId && row.lotId ? lots.get(account, row.lotId) as ManagedLot | null : null;
+    const groupQuantity = row.groupId
+      ? anchor && groupIdFor(anchor) === row.groupId
+        ? groupMembers(anchor).reduce((sum, lot) => sum + lot.remainingQuantity, 0) : null
       : ctx.opening.quantity;
     return ctx.lifecycle === row.lifecycle && groupQuantity === row.quantity + row.partial.quantity &&
       String(current?.status ?? current?.ordstatus).toUpperCase().replace(/ /g, "_") === "TRIGGER_PENDING" &&
@@ -157,7 +159,7 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
   const groupIdFor = (lot: ManagedLot) => lot.entryOrderId || `legacy:${lot.lotId}`;
   const groupMembers = (lot: ManagedLot): ManagedLot[] => (lots.listBySymbol(account, lot.symbol) as ManagedLot[])
     .filter(item => item.remainingQuantity > 0 && groupIdFor(item) === groupIdFor(lot));
-  async function emergencyExit(lot: ManagedLot) {
+  async function emergencyExit(lot: ManagedLot, requestedLots: number | null = null) {
     const started = Date.now();
     const ctx = await load(lot.symbol);
     const ids = ctx.orders.map(order => order.norenordno);
@@ -197,7 +199,13 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
     const selected = verified.find(item => item.lotId === lot.lotId);
     if (!selected || selected.side !== ctx.opening.side) throw conflict("Lot does not match the verified broker position");
     const members = verified.filter(item => groupIdFor(item) === groupIdFor(selected));
-    const quantity = members.reduce((sum, item) => sum + item.remainingQuantity, 0);
+    const groupQuantity = members.reduce((sum, item) => sum + item.remainingQuantity, 0);
+    const size = Number(ctx.position.ls);
+    const quantity = requestedLots === null ? groupQuantity : requestedLots * size;
+    if (!Number.isSafeInteger(size) || size <= 0 || !Number.isSafeInteger(quantity) ||
+        quantity <= 0 || quantity > groupQuantity) {
+      throw conflict("Select a valid number of open contract lots");
+    }
     const rejected = members.map(item => stops.rejected(lot.symbol, item.lotId))
       .find(row => row?.groupId === groupIdFor(selected));
     if (!rejected || rejected.lifecycle !== ctx.lifecycle || rejected.account !== account ||
@@ -435,11 +443,13 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
           recordFill(row, row.groupId ? membersForStop(row).map(lot => lot.lotId) : row.lotId, order);
         }
         const child = owned.find(o => o.orderId === row.partial?.orderId);
-        if (child) recordFill(row, row.partial.selectedLotId ?? row.lotId, child);
+        if (child) recordFill(row, row.partial.selectedLotId ??
+          (row.groupId ? membersForStop(row).map(lot => lot.lotId) : row.lotId), child);
       }
       await stops.observe(orders, (row, order) => {
         if (order.role === "partial_exit") {
-          recordFill(row, row.partial.selectedLotId ?? row.lotId, order);
+          recordFill(row, row.partial.selectedLotId ??
+            (row.groupId ? membersForStop(row).map(lot => lot.lotId) : row.lotId), order);
           return;
         }
         recordFill(row, row.groupId ? membersForStop(row).map(lot => lot.lotId) : row.lotId, order);

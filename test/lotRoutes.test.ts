@@ -191,8 +191,8 @@ test("unprotected lots are not sent to the server monitor or exited by a virtual
 
   const blocked = await dispatch(router, "POST", "/risk/internal/lots/trigger",
     { lotId: first.lotId, reason: "Stop-loss", ltp: 89, rev: "unprotected", quoteAt: Date.now() }, auth);
-  assert.equal(blocked.status, 200);
-  assert.equal(blocked.body.handled, false);
+  assert.equal(blocked.status, 409);
+  assert.match(blocked.body.message, /explicitly configured virtual SL/);
   assert.equal(placed.length, 0);
   assert.equal(lotLedger.get("fake-user", second.lotId).status, "OPEN");
   assert.deepEqual((await dispatch(router, "GET", "/risk/internal/lots", {}, auth)).body.lots, []);
@@ -279,6 +279,6 @@ test("legacy virtual lot triggers cannot exit without a confirmed broker SL-LMT"
     lotId: lot.lotId, reason: "Stop-loss", ltp: 89, rev: revision, quoteAt: Date.now(),
   }, auth);
   assert.equal(blocked.status, 409);
-  assert.match(blocked.body.message, /confirmed SL-LMT/);
+  assert.match(blocked.body.message, /explicitly configured virtual SL/);
   assert.equal(orders, 0);
 });

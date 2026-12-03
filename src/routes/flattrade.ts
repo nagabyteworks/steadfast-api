@@ -293,6 +293,25 @@ const createFlattradeRouter = (
       }
     });
 
+    router.patch("/lots/:lotId/virtual-stop", requireTradingEnabled, requireServerManagedTrading, async (req, res) => {
+      const value = req.body?.value;
+      if (value !== null && (typeof value !== "number" || !Number.isFinite(value) || value <= 0)) {
+        return res.status(400).json({ message: "A positive virtual SL or null is required" });
+      }
+      const account = lotAccount();
+      const lot = lotLedger.get(account, req.params.lotId);
+      if (!lot || lot.remainingQuantity <= 0) return res.status(404).json({ message: "Active lot not found" });
+      if (!protection) return res.status(503).json({ message: "Server protection is unavailable" });
+      try {
+        const members = await protection.exclusive(lot.symbol,
+          async () => lotLedger.setVirtualStopGroup(account, lot.lotId, value));
+        notifyRiskChanged();
+        return res.set("Cache-Control", "no-store").json({ lots: members });
+      } catch (error) {
+        return res.status(error.status || 500).json({ message: error.status ? error.message : "Unable to update virtual SL" });
+      }
+    });
+
     const managedLots = (symbol: string) => protection && (protection.lotWise(symbol) || protection.ownsSymbol(symbol));
     const monitoredLot = lot => {
       if (!managedLots(lot.symbol)) return lot;
@@ -306,7 +325,7 @@ const createFlattradeRouter = (
         monitor: parent?.status === "armed" ? parent.monitor : lot.monitor };
     };
     const reply = (status, body) => ({ status, body });
-    const performLotExitCore = async (lotId, reason, ltp = null, { monitor = null } = {}) => {
+    const performLotExitCore = async (lotId, reason, ltp = null, { monitor = null, lots: requestedLots = null } = {}) => {
       const account = lotAccount();
       const lot = lotLedger.get(account, lotId);
       const sign = lot?.side === "long" ? 1 : -1;
@@ -321,6 +340,76 @@ const createFlattradeRouter = (
       }
       const managedStop = protection?.stopForLot(lot) ?? protection?.stops.get(lot.symbol, null);
       if (!managedStop) {
+        const groupMembers = lotLedger.listBySymbol(account, lot.symbol).filter(member =>
+          member.positionId === lot.positionId && member.remainingQuantity > 0 &&
+          (lot.entryOrderId ? member.entryOrderId === lot.entryOrderId : member.lotId === lot.lotId));
+        const rejectedProtection = protection && groupMembers.some(member =>
+          protection.stops.rejected(lot.symbol, member.lotId));
+        if (reason === "Manual exit" && protection && !protection.ownsSymbol(lot.symbol) && !rejectedProtection) {
+          if (riskStore?.hasManualStops(account, lot.symbol)) {
+            return reply(409, { message: "A broker stop is active or unconfirmed; check broker before exiting" });
+          }
+          if (riskStore?.getExitOrderId(account, lot.symbol) || lotLedger.listBySymbol(account, lot.symbol).some(member =>
+            member.executionIntentId && ["EXIT_PENDING", "EXIT_PARTIALLY_FILLED"].includes(member.status))) {
+            return reply(409, { message: "An exit is already in progress; check broker before exiting" });
+          }
+          const ctx = await protection.load(lot.symbol);
+          const open = Number(ctx.position.netqty);
+          const size = Number(ctx.position.ls);
+          const side = lot.side === "long" ? "S" : "B";
+          const members = groupMembers;
+          const groupQuantity = members.reduce((sum, member) => sum + member.remainingQuantity, 0);
+          const quantity = requestedLots === null ? groupQuantity : requestedLots * size;
+          if (ctx.position.exch !== lot.exchange || ctx.position.prd !== lot.productType ||
+              !Number.isSafeInteger(open) || (lot.side === "long" ? open <= 0 : open >= 0) ||
+              !Number.isSafeInteger(size) || size <= 0 || !Number.isSafeInteger(quantity) ||
+              quantity <= 0 || quantity > groupQuantity || quantity > Math.abs(open)) {
+            return reply(409, { message: "Position or selected lot quantity changed; refresh before exiting" });
+          }
+          if (ctx.orders.some(order => order.tsym === lot.symbol && order.exch === lot.exchange &&
+              order.prd === lot.productType && getOrderState(order) !== "final" &&
+              (String(order.prctyp || "").toUpperCase() === "SL-LMT" || order.trantype === side))) {
+            return reply(409, { message: "A pending broker stop or exit exists; check broker before exiting" });
+          }
+          const selected = [];
+          let left = quantity;
+          for (const member of members) {
+            if (member.remainingQuantity > left) continue;
+            selected.push(member);
+            left -= member.remainingQuantity;
+            if (!left) break;
+          }
+          if (left) return reply(409, { message: "Selected quantity cannot be matched to open ledger lots" });
+          const session = getStoredSession();
+          if (!session?.usersession || session.userid !== account) return reply(401, { message: "Broker session unavailable" });
+          const price = marketableLimitPrice(ctx.position.lp, side === "S");
+          const submitted = [];
+          for (const member of selected) {
+            const intent = randomUUID();
+            const reservation = lotLedger.reserveExit(account, member.lotId, intent, "Group exit submission pending");
+            if (!reservation.reserved) return reply(409, {
+              message: "A lot exit is already in progress; check broker before retrying", orders: submitted,
+            });
+            const fields = {
+              uid: account, actid: account, exch: lot.exchange, tsym: encodeSymbol(lot.symbol),
+              qty: String(reservation.quantity), prc: price, prd: lot.productType,
+              trantype: side, prctyp: "LMT", ret: "DAY", ordersource: "API",
+            };
+            const { data } = await axios.post("https://piconnect.flattrade.in/PiConnectAPI/PlaceOrder",
+              `jData=${JSON.stringify(fields)}&jKey=${session.usersession}`,
+              { headers: { "Content-Type": "application/x-www-form-urlencoded" }, timeout: 10000 });
+            if (data?.stat === "Not_Ok" && !data.norenordno) {
+              lotLedger.releaseExit(account, member.lotId, "Broker rejected group exit");
+              return reply(502, { message: "Broker rejected a group exit; check any already submitted orders", orders: submitted });
+            }
+            if (data?.stat !== "Ok" || typeof data.norenordno !== "string" || !data.norenordno.trim() ||
+                !lotLedger.recordBrokerExit(account, member.lotId, intent, data.norenordno, "Group exit submitted")) {
+              return reply(502, { message: "Group exit status is uncertain; check broker before retrying", orders: submitted });
+            }
+            submitted.push(data.norenordno);
+          }
+          return reply(202, { lot, orders: submitted });
+        }
         if (reason === "Stop-loss" && protection) {
           const ctx = await protection.load(lot.symbol);
           const pendingStop = ctx.orders.find(order =>
@@ -363,7 +452,7 @@ const createFlattradeRouter = (
           return reply(202, { lot, brokerOrderId: data.norenordno, fallbackMarketExit: true });
         }
         if (reason === "Manual exit" && protection) {
-          const order = await protection.emergencyExit(lot);
+          const order = await protection.emergencyExit(lot, requestedLots);
           return reply(202, { lot, brokerOrderId: order.orderId, emergency: true });
         }
         return reply(409, { message: "A confirmed SL-LMT is required before this position can be exited" });
@@ -377,7 +466,6 @@ const createFlattradeRouter = (
           }
         }
         const ctx = await protection.load(lot.symbol);
-        const price = await protection.exitPrice(ctx.position);
         const order = ctx.orders.find(o => o.norenordno === managedStop.orderId);
         const leaves = managedStop.quantity - Number(order?.fillshares || 0);
         const groupQuantity = managedStop.groupId
@@ -393,7 +481,14 @@ const createFlattradeRouter = (
             leaves > ctx.opening.quantity || leaves !== groupQuantity) {
           return reply(409, { message: "Stop quantity or side no longer matches the position" });
         }
-        await protection.stops.exit(managedStop, price);
+        const size = Number(ctx.position.ls);
+        const quantity = requestedLots === null ? groupQuantity : requestedLots * size;
+        if (!Number.isSafeInteger(size) || size <= 0 ||
+            !Number.isSafeInteger(quantity) || quantity <= 0 || quantity > groupQuantity) {
+          return reply(400, { message: "Select a valid number of open contract lots" });
+        }
+        await protection.stops.exit(managedStop, await protection.exitPrice(ctx.position),
+          quantity === groupQuantity ? undefined : quantity);
         return reply(202, { lot, brokerOrderId: managedStop.orderId });
       }
       return reply(409, { message: "A confirmed SL-LMT is required before this position can be exited", lot });
@@ -417,15 +512,27 @@ const createFlattradeRouter = (
 
     // Internal endpoints for the WebSocket service, which monitors server-selected lots.
     const internal = requireInternalToken(internalToken);
+    const virtualRevision = lot => `${lot.virtualStopLoss}|${lot.side}|${lot.remainingQuantity}|${lot.updatedAt}`;
+    const virtualRule = lot => ({
+      tsym: `@virtual:${lot.lotId}`, symbol: lot.symbol, instrument: lot.instrument, side: lot.side,
+      entry: lot.entryAveragePrice, mode: "static", slPrice: lot.virtualStopLoss, slPoints: null,
+      targetPrice: null, trailPoints: null, rev: virtualRevision(lot), monitor: "server",
+    });
     router.get("/risk/internal/lots", internal, (req, res) => {
       const parents = new Map<string, any>((riskStore?.list() ?? []).map((rule) => [rule.tsym, rule]));
-      const lots = lotLedger.list(lotAccount())
+      const all = lotLedger.list(lotAccount());
+      const lots = (serverManagedAccount ? [] : all)
         .filter(lot => managedLots(lot.symbol) ||
           !protection?.stopForLot(lot) && !protection?.stops.get(lot.symbol, null))
         .map(monitoredLot)
-        .filter(lot => isLotMonitorable(lot, "server", managedLots(lot.symbol) ? null : parents.get(lot.symbol)));
-      res.set("Cache-Control", "no-store").json({ lots: lots.map(lot => lotMonitorRule(lot,
-        managedLots(lot.symbol) ? null : parents.get(lot.symbol))) });
+        .filter(lot => lot.virtualStopLoss == null &&
+          isLotMonitorable(lot, "server", managedLots(lot.symbol) ? null : parents.get(lot.symbol)));
+      const virtual = all.filter(lot => lot.virtualStopLoss != null && lot.remainingQuantity > 0 &&
+        lot.status === "OPEN" && lot.instrument && !lot.executionIntentId &&
+        !protection?.ownsSymbol(lot.symbol) && !riskStore?.hasManualStops(lotAccount(), lot.symbol)).map(virtualRule);
+      res.set("Cache-Control", "no-store").json({ lots: [
+        ...lots.map(lot => lotMonitorRule(lot, managedLots(lot.symbol) ? null : parents.get(lot.symbol))), ...virtual,
+      ] });
     });
     router.post("/risk/internal/lots/trigger", internal, requireTradingEnabled, requireServerManagedTrading,
       async (req, res) => {
@@ -436,6 +543,80 @@ const createFlattradeRouter = (
         }
         if (!isFreshQuote(quoteAt)) {
           return res.status(409).json({ message: "Trigger price is stale" });
+        }
+        if (lotId.startsWith("@virtual:")) {
+          if (reason !== "Stop-loss" || !protection) return res.status(409).json({ message: "Virtual SL is unavailable" });
+          const id = lotId.slice("@virtual:".length);
+          const initial = lotLedger.get(lotAccount(), id);
+          if (!initial) return res.set("Cache-Control", "no-store").json({ handled: false });
+          try {
+            const result = await protection.exclusive(initial.symbol, async () => {
+              const account = lotAccount();
+              const lot = lotLedger.get(account, id);
+              if (!lot || lot.virtualStopLoss == null || lot.status !== "OPEN" ||
+                  lot.executionIntentId || virtualRevision(lot) !== rev ||
+                  (lot.side === "long" ? ltp > lot.virtualStopLoss : ltp < lot.virtualStopLoss)) {
+                return null;
+              }
+              if (protection.ownsSymbol(lot.symbol) || riskStore?.hasManualStops(account, lot.symbol)) {
+                throw Object.assign(new Error("Broker SL-LMT exists or is unconfirmed; virtual SL is suspended"), { status: 409 });
+              }
+              if (riskStore?.getExitOrderId(account, lot.symbol) ||
+                  lotLedger.listBySymbol(account, lot.symbol).some(member =>
+                    member.executionIntentId && ["EXIT_PENDING", "EXIT_PARTIALLY_FILLED"].includes(member.status))) {
+                throw Object.assign(new Error("An exit is in progress; virtual SL is suspended"), { status: 409 });
+              }
+              const ctx = await protection.load(lot.symbol);
+              const open = Number(ctx.position.netqty);
+              if (ctx.position.exch !== lot.exchange || ctx.position.prd !== lot.productType ||
+                  !Number.isSafeInteger(open) || (lot.side === "long" ? open <= 0 : open >= 0) ||
+                  Math.abs(open) < lot.remainingQuantity) {
+                throw Object.assign(new Error("Position changed; virtual SL exit was not sent"), { status: 409 });
+              }
+              const exitSide = lot.side === "long" ? "S" : "B";
+              if (ctx.orders.some(order => order.tsym === lot.symbol && order.exch === lot.exchange &&
+                  order.prd === lot.productType && getOrderState(order) !== "final" &&
+                  (String(order.prctyp || "").toUpperCase() === "SL-LMT" || order.trantype === exitSide))) {
+                throw Object.assign(new Error("A pending broker stop or exit exists; virtual SL is suspended"), { status: 409 });
+              }
+              const intent = randomUUID();
+              const reservation = lotLedger.reserveExit(account, id, intent, "Virtual SL exit submission pending");
+              if (!reservation.reserved) throw Object.assign(new Error(reservation.reason), { status: 409 });
+              const session = getStoredSession();
+              if (!session?.usersession || session.userid !== account) {
+                lotLedger.releaseExit(account, id, "Broker session unavailable before virtual SL exit");
+                throw Object.assign(new Error("Broker session unavailable"), { status: 401 });
+              }
+              const body = {
+                uid: account, actid: account, exch: lot.exchange, tsym: encodeSymbol(lot.symbol),
+                qty: String(reservation.quantity), prc: marketableLimitPrice(ltp, exitSide === "S"),
+                prd: lot.productType, trantype: exitSide, prctyp: "LMT", ret: "DAY", ordersource: "API",
+              };
+              const { data } = await axios.post("https://piconnect.flattrade.in/PiConnectAPI/PlaceOrder",
+                `jData=${JSON.stringify(body)}&jKey=${session.usersession}`,
+                { headers: { "Content-Type": "application/x-www-form-urlencoded" }, timeout: 10000 });
+              if (data?.stat === "Not_Ok" && !data.norenordno) {
+                lotLedger.releaseExit(account, id, "Broker rejected virtual SL exit");
+                throw Object.assign(new Error("Broker rejected the virtual SL exit"), { status: 502 });
+              }
+              if (data?.stat !== "Ok" || typeof data.norenordno !== "string" || !data.norenordno.trim()) {
+                throw Object.assign(new Error("Virtual SL exit status is uncertain; check broker"), { status: 502 });
+              }
+              if (!lotLedger.recordBrokerExit(account, id, intent, data.norenordno, "Virtual SL exit submitted")) {
+                throw Object.assign(new Error("Virtual SL exit acknowledgement could not be recorded; check broker"), { status: 502 });
+              }
+              return data.norenordno;
+            });
+            notifyRiskChanged();
+            if (result && reconciliationService) void reconciliationService.requestNow("virtual_sl_exit");
+            return res.set("Cache-Control", "no-store").json({ handled: Boolean(result), ...(result && { brokerOrderId: result }) });
+          } catch (error) {
+            console.error("Virtual SL exit not confirmed", { status: error.status, code: error.code });
+            return res.status(error.status || 502).json({ message: error.status ? error.message : "Virtual SL exit status is uncertain; check broker" });
+          }
+        }
+        if (serverManagedAccount) {
+          return res.status(409).json({ message: "Only explicitly configured virtual SLs may trigger lot exits" });
         }
         const lot = lotLedger.get(lotAccount(), lotId);
         if (!lot || lotRevision(monitoredLot(lot), managedLots(lot.symbol) ? null : riskStore?.get(lot.symbol)) !== rev) return res.set("Cache-Control", "no-store").json({ handled: false });
@@ -518,7 +699,14 @@ const createFlattradeRouter = (
       res.status(202).json(body);
     });
     router.post("/lots/:lotId/exit", requireTradingEnabled, requireServerManagedTrading,
-      async (req, res) => sendResult(res, await performLotExit(req.params.lotId, "Manual exit", req.body?.ltp)));
+      async (req, res) => {
+        const requested = req.body?.lots;
+        if (requested != null && (!Number.isSafeInteger(requested) || requested <= 0)) {
+          return res.status(400).json({ message: "A positive whole number of lots is required" });
+        }
+        return sendResult(res, await performLotExit(req.params.lotId, "Manual exit", req.body?.ltp,
+          { lots: requested ?? null }));
+      });
     router.delete("/lots/:lotId", (req, res) => {
       const account = serverManagedAccount ? (process.env.FLATTRADE_CLIENT_ID || "") : (req.query.FLATTRADE_CLIENT_ID || "");
       const lot = lotLedger.get(account, req.params.lotId);
@@ -1019,7 +1207,12 @@ const createFlattradeRouter = (
         const submitted: Array<{ orderId: string; quantity: number; operation: string }> = [];
         let requestInFlight = false;
         let brokerRejection: string | null = null;
+        const submitManualStop = async () => {
         try {
+          if (protection && lotLedger.listBySymbol(currentSession.userid, jData.tsym).some(lot =>
+            lot.executionIntentId && ["EXIT_PENDING", "EXIT_PARTIALLY_FILLED"].includes(lot.status))) {
+            return res.status(409).json({ message: "An exit is in progress; confirm it before placing an SL-LMT" });
+          }
           const request = async (fields: Record<string, string>) => {
             try {
               return (await axios.post(
@@ -1050,16 +1243,20 @@ const createFlattradeRouter = (
               prctyp: "SL-LMT", ret: "DAY", qty: String(chunk),
               prc: limit.toFixed(2), trgprc: trigger.toFixed(2),
             };
+            const intent = randomUUID();
+            if (protection) riskStore.beginManualStop(intent, currentSession.userid, jData.tsym, jData.exch, jData.prd);
             requestInFlight = true;
             const result = await request(fields);
             if (result?.stat !== "Ok" || typeof result.norenordno !== "string" || !result.norenordno.trim()) {
               if (result?.stat === "Not_Ok" && typeof result.emsg === "string" && result.emsg.trim() && !result.norenordno) {
+                if (protection) riskStore.clearManualStop(intent);
                 requestInFlight = false;
                 brokerRejection = result.emsg.trim().split(jKey).join("[redacted]").slice(0, 500);
                 if (!submitted.length) return res.json({ stat: "Not_Ok", emsg: brokerRejection });
               }
               throw new Error("Stop order acknowledgement is missing or rejected");
             }
+            if (protection) riskStore.acknowledgeManualStop(intent, result.norenordno);
             requestInFlight = false;
             submitted.push({ orderId: result.norenordno, quantity: chunk, operation: "created" });
             remaining -= chunk;
@@ -1077,6 +1274,14 @@ const createFlattradeRouter = (
           });
         } finally {
           if (reconciliationService) void reconciliationService.requestNow("manual_stop_order");
+        }
+        };
+        try {
+          return await (protection ? protection.exclusive(jData.tsym, submitManualStop) : submitManualStop());
+        } catch (error) {
+          return res.status(error.status || 502).json({
+            message: error.status ? error.message : "Unable to submit the stop order",
+          });
         }
       }
       const currentStop = !manualExit && protection?.stops.list(jData.tsym)[0];

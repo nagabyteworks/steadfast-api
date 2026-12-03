@@ -321,6 +321,47 @@ const createFlattradeRouter = (
       }
       const managedStop = protection?.stopForLot(lot) ?? protection?.stops.get(lot.symbol, null);
       if (!managedStop) {
+        if (reason === "Stop-loss" && protection) {
+          const ctx = await protection.load(lot.symbol);
+          const pendingStop = ctx.orders.find(order =>
+            order.tsym === lot.symbol && order.exch === ctx.position.exch &&
+            order.prd === ctx.position.prd &&
+            String(order.prctyp || "").toUpperCase() === "SL-LMT" &&
+            getOrderState(order) !== "final");
+          if (pendingStop) {
+            return reply(409, { message: "A pending SL-LMT order exists for this symbol", lot });
+          }
+          const intent = randomUUID();
+          const reservation = lotLedger.reserveExit(account, lotId, intent);
+          if (!reservation.reserved) return reply(409, { message: reservation.reason, lot: reservation.lot });
+          const side = lot.side === "long" || lot.side === "BUY" ? "S" : "B";
+          const body = {
+            uid: account,
+            actid: account,
+            exch: ctx.position.exch,
+            tsym: encodeSymbol(lot.symbol),
+            qty: String(lot.remainingQuantity),
+            prc: marketableLimitPrice(ltp, side === "S"),
+            prd: ctx.position.prd,
+            trantype: side,
+            prctyp: "LMT",
+            ret: "DAY",
+            ordersource: "API",
+          };
+          const session = getStoredSession();
+          const { data } = await axios.post(
+            "https://piconnect.flattrade.in/PiConnectAPI/PlaceOrder",
+            `jData=${JSON.stringify(body)}&jKey=${session.usersession}`,
+            { headers: { "Content-Type": "application/x-www-form-urlencoded" }, timeout: 10000 }
+          );
+          if (data?.stat !== "Ok" || !data.norenordno) {
+            lotLedger.releaseExit(account, lotId, "Fallback market-exit submission failed");
+            return reply(502, { message: "Broker rejected the fallback market exit", lot });
+          }
+          lotLedger.recordBrokerExit(account, lotId, intent, data.norenordno,
+            "Fallback market exit submitted after stop-loss crossing");
+          return reply(202, { lot, brokerOrderId: data.norenordno, fallbackMarketExit: true });
+        }
         if (reason === "Manual exit" && protection) {
           const order = await protection.emergencyExit(lot);
           return reply(202, { lot, brokerOrderId: order.orderId, emergency: true });

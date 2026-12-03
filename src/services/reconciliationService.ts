@@ -320,7 +320,8 @@ function createReconciliationService({
       for (const lot of lotLedger.list(account || "")) {
         if (!lot.brokerOrderId && lot.executionIntentId &&
             ["EXIT_PENDING", "EXIT_PARTIALLY_FILLED"].includes(lot.status) &&
-            !["Virtual SL exit submission pending", "Group exit submission pending"].includes(lot.executionMessage)) {
+            !["Virtual SL exit submission pending", "Virtual target exit submission pending",
+              "Group exit submission pending"].includes(lot.executionMessage)) {
           const exitSide = lot.side === "long" ? "S" : "B";
           const matches = orders.filter((item) =>
             item.tsym === lot.symbol && item.exch === lot.exchange &&

@@ -137,6 +137,126 @@ test("virtual SL is separate from the broker stop and can be removed without can
   assert.equal(f.orders[1].prctyp, "SL-LMT");
 });
 
+test("independent target submits tracked exits for its whole group without an SL-LMT", async t => {
+  const f = fixture(t);
+  const [lot] = addUnprotectedLots(f);
+  assert.equal((await f.request("PATCH", `/lots/${lot.lotId}/virtual-target`, { value: 120 })).status, 200);
+  assert.deepEqual(f.lots.listBySymbol(session.userid, symbol).map(item => item.virtualTarget), [120, 120]);
+  const rules = (await f.internal("GET", "lots")).body.lots;
+  assert.equal(rules.length, 1);
+  const tick = { lotId: rules[0].tsym, rev: rules[0].rev, reason: "Target", quoteAt: Date.now() };
+  assert.equal((await f.internal("POST", "lots/trigger", { ...tick, ltp: 119 })).body.handled, false);
+  assert.equal((await f.internal("POST", "lots/trigger", { ...tick, ltp: 121 })).body.handled, true);
+  assert.deepEqual(f.orders.slice(1).map(order => [order.prctyp, order.trantype, order.qty]),
+    [["LMT", "S", "75"], ["LMT", "S", "75"]]);
+  assert.equal((await f.internal("POST", "lots/trigger", { ...tick, ltp: 121 })).body.handled, false);
+  await f.cycle();
+  assert.deepEqual(f.lots.listBySymbol(session.userid, symbol).map(item => item.virtualTarget), [120, 120]);
+});
+
+test("changed targets and outstanding exits prevent stale or duplicate target orders", async t => {
+  const f = fixture(t);
+  const [lot] = addUnprotectedLots(f);
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-target`, { value: 120 });
+  const [rule] = (await f.internal("GET", "lots")).body.lots;
+  const tick = { lotId: rule.tsym, rev: rule.rev, reason: "Target", quoteAt: Date.now(), ltp: 121 };
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-target`, { value: 130 });
+  assert.equal((await f.internal("POST", "lots/trigger", tick)).body.handled, false);
+  const [updated] = (await f.internal("GET", "lots")).body.lots;
+  f.orders.push({ ...bookPosition, norenordno: "other", trantype: "S",
+    prctyp: "LMT", qty: "75", status: "OPEN", fillshares: "0" });
+  assert.equal((await f.internal("POST", "lots/trigger", { ...tick, rev: updated.rev, ltp: 131 })).status, 409);
+  assert.equal(f.writes.length, 0);
+});
+
+test("an uncertain target order remains reserved and is not submitted twice", async t => {
+  const f = fixture(t);
+  const [lot] = addUnprotectedLots(f);
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-target`, { value: 120 });
+  const [rule] = (await f.internal("GET", "lots")).body.lots;
+  const original = axios.post;
+  let submissions = 0;
+  axios.post = async (url, payload, ...rest) => {
+    if (url.endsWith("/PlaceOrder")) {
+      submissions++;
+      throw Object.assign(new Error("timeout"), { code: "ETIMEDOUT" });
+    }
+    return original(url, payload, ...rest);
+  };
+  const tick = { lotId: rule.tsym, rev: rule.rev, reason: "Target", quoteAt: Date.now(), ltp: 121 };
+  assert.equal((await f.internal("POST", "lots/trigger", tick)).status, 502);
+  assert.equal((await f.internal("POST", "lots/trigger", tick)).body.handled, false);
+  assert.equal(f.lots.get(session.userid, lot.lotId).status, "EXIT_PENDING");
+  f.orders.push({ ...bookPosition, norenordno: "external", trantype: "S",
+    prctyp: "LMT", qty: "75", status: "OPEN", fillshares: "0" });
+  await f.cycle();
+  assert.equal(f.lots.get(session.userid, lot.lotId).brokerOrderId, null);
+  assert.equal(submissions, 1);
+});
+
+test("independent target leaves a manual SL-LMT in place when submitting the exit", async t => {
+  const f = fixture(t);
+  const [lot] = addUnprotectedLots(f);
+  f.orders.push({ ...bookPosition, norenordno: "manual", trantype: "S",
+    prctyp: "SL-LMT", qty: "150", status: "TRIGGER_PENDING", fillshares: "0" });
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-target`, { value: 120 });
+  const [rule] = (await f.internal("GET", "lots")).body.lots;
+  const result = await f.internal("POST", "lots/trigger", {
+    lotId: rule.tsym, rev: rule.rev, reason: "Target", ltp: 121, quoteAt: Date.now(),
+  });
+  assert.equal(result.body.handled, true);
+  assert.equal(f.orders[1].status, "TRIGGER_PENDING");
+  assert.deepEqual(f.writes.map(write => write.action), ["PlaceOrder", "PlaceOrder"]);
+});
+
+test("independent target coordinates the exit through its confirmed managed broker stop", async t => {
+  const f = fixture(t);
+  const original = axios.post;
+  axios.post = async (url, payload, ...rest) =>
+    url.endsWith("/GetQuotes") ? { data: depthQuote() } : original(url, payload, ...rest);
+  await f.entry();
+  const [lot] = f.lots.list(session.userid);
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-target`, { value: 120 });
+  const [rule] = (await f.internal("GET", "lots")).body.lots.filter(item => item.tsym.startsWith("@target:"));
+  const result = await f.internal("POST", "lots/trigger", {
+    lotId: rule.tsym, rev: rule.rev, reason: "Target", ltp: 121, quoteAt: Date.now(),
+  });
+  assert.equal(result.body.handled, true);
+  assert.equal(f.writes.at(-1).action, "ModifyOrder");
+  assert.equal(f.writes.at(-1).prctyp, "LMT");
+  assert.equal(f.orders.length, 2);
+});
+
+test("a target cannot duplicate an already pending managed exit even with an external stop", async t => {
+  const f = fixture(t);
+  const original = axios.post;
+  axios.post = async (url, payload, ...rest) =>
+    url.endsWith("/GetQuotes") ? { data: depthQuote() } : original(url, payload, ...rest);
+  await f.entry();
+  const [lot] = f.lots.list(session.userid);
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-target`, { value: 120 });
+  const [rule] = (await f.internal("GET", "lots")).body.lots.filter(item => item.tsym.startsWith("@target:"));
+  assert.equal((await f.request("POST", `/lots/${lot.lotId}/exit`, {})).status, 202);
+  f.orders.push({ ...bookPosition, norenordno: "manual", trantype: "S",
+    prctyp: "SL-LMT", qty: "75", status: "TRIGGER_PENDING", fillshares: "0" });
+  const writes = f.writes.length;
+  assert.equal((await f.internal("POST", "lots/trigger", {
+    lotId: rule.tsym, rev: rule.rev, reason: "Target", ltp: 121, quoteAt: Date.now(),
+  })).status, 409);
+  assert.equal(f.writes.length, writes);
+});
+
+test("short virtual targets trigger only when the price falls to the saved level", async t => {
+  const f = fixture(t);
+  const [lot] = addUnprotectedLots(f, "short");
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-target`, { value: 80 });
+  const [rule] = (await f.internal("GET", "lots")).body.lots;
+  const tick = { lotId: rule.tsym, rev: rule.rev, reason: "Target", quoteAt: Date.now() };
+  assert.equal((await f.internal("POST", "lots/trigger", { ...tick, ltp: 81 })).body.handled, false);
+  assert.equal((await f.internal("POST", "lots/trigger", { ...tick, ltp: 79 })).body.handled, true);
+  assert.deepEqual(f.orders.slice(1).map(order => order.trantype), ["B", "B"]);
+});
+
 test("virtual SL submits one tracked marketable exit when no broker stop or exit exists", async t => {
   const f = fixture(t);
   const [lot] = addUnprotectedLots(f);

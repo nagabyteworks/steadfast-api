@@ -17,7 +17,7 @@ import {
 } from "../domain/lotSync.js";
 import { isFreshQuote } from "../domain/quoteFreshness.js";
 import { entryTrailSettings, type TrailingProtection } from "../services/trailingProtection.js";
-import { getOrderState } from "../services/reconciliationService.js";
+import { asBook, getOrderState } from "../services/reconciliationService.js";
 import { diagnostic } from "../services/diagnostics.js";
 import { apiDirectory } from "../runtimePaths.js";
 import type { StoredCredentials, SymbolStrike } from "../types/domain.js";
@@ -293,10 +293,12 @@ const createFlattradeRouter = (
       }
     });
 
-    router.patch("/lots/:lotId/virtual-stop", requireTradingEnabled, requireServerManagedTrading, async (req, res) => {
+    router.patch("/lots/:lotId/virtual-:level", requireTradingEnabled, requireServerManagedTrading, async (req, res) => {
+      const level = req.params.level;
+      if (level !== "stop" && level !== "target") return res.status(404).json({ message: "Unknown virtual level" });
       const value = req.body?.value;
       if (value !== null && (typeof value !== "number" || !Number.isFinite(value) || value <= 0)) {
-        return res.status(400).json({ message: "A positive virtual SL or null is required" });
+        return res.status(400).json({ message: "A positive virtual level or null is required" });
       }
       const account = lotAccount();
       const lot = lotLedger.get(account, req.params.lotId);
@@ -304,7 +306,7 @@ const createFlattradeRouter = (
       if (!protection) return res.status(503).json({ message: "Server protection is unavailable" });
       try {
         const members = await protection.exclusive(lot.symbol,
-          async () => lotLedger.setVirtualStopGroup(account, lot.lotId, value));
+          async () => lotLedger.setVirtualLevelGroup(account, lot.lotId, level, value));
         notifyRiskChanged();
         return res.set("Cache-Control", "no-store").json({ lots: members });
       } catch (error) {
@@ -518,6 +520,12 @@ const createFlattradeRouter = (
       entry: lot.entryAveragePrice, mode: "static", slPrice: lot.virtualStopLoss, slPoints: null,
       targetPrice: null, trailPoints: null, rev: virtualRevision(lot), monitor: "server",
     });
+    const targetRevision = lot => `${lot.virtualTarget}|${lot.side}|${lot.remainingQuantity}|${lot.updatedAt}`;
+    const targetRule = lot => ({
+      tsym: `@target:${lot.lotId}`, symbol: lot.symbol, instrument: lot.instrument, side: lot.side,
+      entry: lot.entryAveragePrice, mode: "static", slPrice: null, slPoints: null,
+      targetPrice: lot.virtualTarget, trailPoints: null, rev: targetRevision(lot), monitor: "server",
+    });
     router.get("/risk/internal/lots", internal, (req, res) => {
       const parents = new Map<string, any>((riskStore?.list() ?? []).map((rule) => [rule.tsym, rule]));
       const all = lotLedger.list(lotAccount());
@@ -530,8 +538,17 @@ const createFlattradeRouter = (
       const virtual = all.filter(lot => lot.virtualStopLoss != null && lot.remainingQuantity > 0 &&
         lot.status === "OPEN" && lot.instrument && !lot.executionIntentId &&
         !protection?.ownsSymbol(lot.symbol) && !riskStore?.hasManualStops(lotAccount(), lot.symbol)).map(virtualRule);
+      const groups = new Set<string>();
+      const targets = all.filter(lot => {
+        if (lot.virtualTarget == null || lot.remainingQuantity <= 0 || lot.status !== "OPEN" ||
+            !lot.instrument || lot.executionIntentId) return false;
+        const key = `${lot.positionId}|${lot.entryOrderId || lot.lotId}`;
+        if (groups.has(key)) return false;
+        groups.add(key);
+        return true;
+      }).map(targetRule);
       res.set("Cache-Control", "no-store").json({ lots: [
-        ...lots.map(lot => lotMonitorRule(lot, managedLots(lot.symbol) ? null : parents.get(lot.symbol))), ...virtual,
+        ...lots.map(lot => lotMonitorRule(lot, managedLots(lot.symbol) ? null : parents.get(lot.symbol))), ...virtual, ...targets,
       ] });
     });
     router.post("/risk/internal/lots/trigger", internal, requireTradingEnabled, requireServerManagedTrading,
@@ -543,6 +560,95 @@ const createFlattradeRouter = (
         }
         if (!isFreshQuote(quoteAt)) {
           return res.status(409).json({ message: "Trigger price is stale" });
+        }
+        if (lotId.startsWith("@target:")) {
+          if (reason !== "Target" || !protection) return res.status(409).json({ message: "Virtual target is unavailable" });
+          const id = lotId.slice("@target:".length);
+          const initial = lotLedger.get(lotAccount(), id);
+          if (!initial) return res.set("Cache-Control", "no-store").json({ handled: false });
+          try {
+            const result = await protection.exclusive(initial.symbol, async () => {
+              const account = lotAccount();
+              const lot = lotLedger.get(account, id);
+              if (!lot || lot.virtualTarget == null || lot.status !== "OPEN" || lot.executionIntentId ||
+                  targetRevision(lot) !== rev ||
+                  (lot.side === "long" ? ltp < lot.virtualTarget : ltp > lot.virtualTarget)) return null;
+              if (riskStore?.getExitOrderId(account, lot.symbol) || lotLedger.listBySymbol(account, lot.symbol).some(member =>
+                member.executionIntentId && ["EXIT_PENDING", "EXIT_PARTIALLY_FILLED"].includes(member.status))) {
+                throw Object.assign(new Error("An exit is already in progress"), { status: 409 });
+              }
+              const session = getStoredSession();
+              if (!session?.usersession || session.userid !== account) {
+                throw Object.assign(new Error("Broker session unavailable"), { status: 401 });
+              }
+              const read = async (endpoint: string, fields: Record<string, string>) => asBook((await axios.post(
+                `https://piconnect.flattrade.in/PiConnectAPI/${endpoint}`,
+                `jData=${JSON.stringify({ uid: account, ...fields })}&jKey=${session.usersession}`,
+                { headers: { "Content-Type": "application/x-www-form-urlencoded" }, timeout: 10000 },
+              )).data, endpoint);
+              const positions = (await read("PositionBook", { actid: account })).filter(position =>
+                position.tsym === lot.symbol && position.exch === lot.exchange && position.prd === lot.productType);
+              const open = Number(positions[0]?.netqty);
+              const members = lotLedger.listBySymbol(account, lot.symbol).filter(member =>
+                member.positionId === lot.positionId && member.remainingQuantity > 0 &&
+                (lot.entryOrderId ? member.entryOrderId === lot.entryOrderId : member.lotId === lot.lotId));
+              const quantity = members.reduce((sum, member) => sum + member.remainingQuantity, 0);
+              if (positions.length !== 1 || !Number.isSafeInteger(open) ||
+                  (lot.side === "long" ? open <= 0 : open >= 0) || quantity <= 0 || quantity > Math.abs(open)) {
+                throw Object.assign(new Error("Position changed; target exit was not sent"), { status: 409 });
+              }
+              const orders = await read("OrderBook", { prd: lot.productType });
+              const exitSide = lot.side === "long" ? "S" : "B";
+              const active = orders.filter(order => order.tsym === lot.symbol && order.exch === lot.exchange &&
+                order.prd === lot.productType && order.trantype === exitSide && getOrderState(order) !== "final");
+              const managedStop = protection.stopForLot(lot) ?? protection.stops.get(lot.symbol, null);
+              const otherOrders = active.filter(order => order.norenordno !== managedStop?.orderId);
+              if (otherOrders.some(order => String(order.prctyp || "").toUpperCase() !== "SL-LMT")) {
+                throw Object.assign(new Error("A broker exit is already pending"), { status: 409 });
+              }
+              const ownedOrder = active.find(order => order.norenordno === managedStop?.orderId);
+              if (managedStop && (managedStop.kind === "emergency_exit" || managedStop.state !== "armed" ||
+                  !managedStop.orderId || !ownedOrder ||
+                  String(ownedOrder.prctyp || "").toUpperCase() !== "SL-LMT")) {
+                throw Object.assign(new Error("Managed protection or an exit is unconfirmed; check broker"), { status: 409 });
+              }
+              if (managedStop && !otherOrders.length) {
+                const exit = await performLotExitCore(id, "Manual exit", ltp);
+                if (exit.status !== 202) throw Object.assign(new Error(exit.body.message), { status: exit.status });
+                return { brokerOrderId: exit.body.brokerOrderId };
+              }
+              const submitted = [];
+              for (const member of members) {
+                const intent = randomUUID();
+                const reservation = lotLedger.reserveExit(account, member.lotId, intent, "Virtual target exit submission pending");
+                if (!reservation.reserved) throw Object.assign(new Error("A group exit is already in progress"), { status: 409 });
+                const body = {
+                  uid: account, actid: account, exch: lot.exchange, tsym: encodeSymbol(lot.symbol),
+                  qty: String(reservation.quantity), prc: marketableLimitPrice(ltp, exitSide === "S"),
+                  prd: lot.productType, trantype: exitSide, prctyp: "LMT", ret: "DAY", ordersource: "API",
+                };
+                const { data } = await axios.post("https://piconnect.flattrade.in/PiConnectAPI/PlaceOrder",
+                  `jData=${JSON.stringify(body)}&jKey=${session.usersession}`,
+                  { headers: { "Content-Type": "application/x-www-form-urlencoded" }, timeout: 10000 });
+                if (data?.stat === "Not_Ok" && !data.norenordno) {
+                  lotLedger.releaseExit(account, member.lotId, "Broker rejected virtual target exit");
+                  throw Object.assign(new Error("Broker rejected a target exit; check previously submitted orders"), { status: 502 });
+                }
+                if (data?.stat !== "Ok" || typeof data.norenordno !== "string" || !data.norenordno.trim() ||
+                    !lotLedger.recordBrokerExit(account, member.lotId, intent, data.norenordno, "Virtual target exit submitted")) {
+                  throw Object.assign(new Error("Target exit status is uncertain; check broker before retrying"), { status: 502 });
+                }
+                submitted.push(data.norenordno);
+              }
+              return { orders: submitted };
+            });
+            notifyRiskChanged();
+            if (result && reconciliationService) void reconciliationService.requestNow("virtual_target_exit");
+            return res.set("Cache-Control", "no-store").json({ handled: Boolean(result), ...result });
+          } catch (error) {
+            console.error("Virtual target exit not confirmed", { status: error.status, code: error.code });
+            return res.status(error.status || 502).json({ message: error.status ? error.message : "Target exit status is uncertain; check broker" });
+          }
         }
         if (lotId.startsWith("@virtual:")) {
           if (reason !== "Stop-loss" || !protection) return res.status(409).json({ message: "Virtual SL is unavailable" });

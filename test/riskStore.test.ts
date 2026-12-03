@@ -57,12 +57,14 @@ test("lot ledger persists independent allocations and restarts", (t) => {
     exchange: "NFO", productType: "M", side: "long", quantity: 75,
     remainingQuantity: 75, entryOrderId: "order-1", entryAveragePrice: 100,
   });
+  ledger.setVirtualLevelGroup("account", "lot-1", "target", 125);
   ledger.close();
   ledger = createLotLedger(directory);
   t.after(() => ledger.close());
   const lot = ledger.listBySymbol("account", "NIFTYCE")[0];
   assert.equal(lot.lotId, "lot-1");
   assert.equal(lot.entryAveragePrice, 100);
+  assert.equal(lot.virtualTarget, 125);
 });
 
 test("inserting discovered lots is atomic and never overwrites another account", (t) => {

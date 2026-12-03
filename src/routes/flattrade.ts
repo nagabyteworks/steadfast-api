@@ -929,7 +929,7 @@ const createFlattradeRouter = (
   // ===> Place Flattrade Order
   router.post(["/placeOrder", "/exitOrder", "/stopOrder"], requireTradingEnabled, requireServerManagedTrading, async (req, res) => {
     const manualExit = req.url.split("?")[0] === "/exitOrder";
-    const manualStop = req.url.split("?")[0] === "/stopOrder";
+    let manualStop = req.url.split("?")[0] === "/stopOrder";
     const { usersession: jKey } = getSession(req);
 
     if (!jKey) {
@@ -942,6 +942,7 @@ const createFlattradeRouter = (
     if (!jData || typeof jData !== "object" || Array.isArray(jData)) {
       return res.status(400).json({ message: "Invalid order payload" });
     }
+    if (String(jData.prctyp || "").toUpperCase() === "SL-LMT") manualStop = true;
 
     let trailSettings;
     if ((manualExit || manualStop) && req.headers["x-steadfast-target-trail"] !== undefined) {
@@ -1046,9 +1047,8 @@ const createFlattradeRouter = (
             const fields = {
               uid: currentSession.userid, actid: currentSession.userid, exch: jData.exch,
               tsym: encodeSymbol(jData.tsym), prd: jData.prd, trantype: jData.trantype,
-              prctyp: "SL-LMT", ret: "DAY", ordersource: "API", qty: String(chunk),
+              prctyp: "SL-LMT", ret: "DAY", qty: String(chunk),
               prc: limit.toFixed(2), trgprc: trigger.toFixed(2),
-              remarks: `sms${randomUUID().replace(/-/g, "").slice(0, 16)}`,
             };
             requestInFlight = true;
             const result = await request(fields);

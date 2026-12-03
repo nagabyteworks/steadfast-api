@@ -200,6 +200,8 @@ test("manual SL-LMT uses the working limit-order wire format with explicit stop 
   assert.equal(brokerOrder.uid, session.userid);
   assert.equal(brokerOrder.actid, session.userid);
   assert.equal("lotSize" in brokerOrder, false);
+  assert.equal("remarks" in brokerOrder, false);
+  assert.equal("ordersource" in brokerOrder, false);
 });
 
 test("manual SL-LMT surfaces HTTP 400 broker rejection instead of uncertainty without retrying", async t => {

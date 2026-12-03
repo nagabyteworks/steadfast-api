@@ -295,7 +295,7 @@ const createFlattradeRouter = (
 
     router.patch("/lots/:lotId/virtual-:level", requireTradingEnabled, requireServerManagedTrading, async (req, res) => {
       const level = req.params.level;
-      if (level !== "stop" && level !== "target") return res.status(404).json({ message: "Unknown virtual level" });
+      if (!["stop", "target", "trailing"].includes(level)) return res.status(404).json({ message: "Unknown virtual level" });
       const value = req.body?.value;
       if (value !== null && (typeof value !== "number" || !Number.isFinite(value) || value <= 0)) {
         return res.status(400).json({ message: "A positive virtual level or null is required" });
@@ -304,13 +304,34 @@ const createFlattradeRouter = (
       const lot = lotLedger.get(account, req.params.lotId);
       if (!lot || lot.remainingQuantity <= 0) return res.status(404).json({ message: "Active lot not found" });
       if (!protection) return res.status(503).json({ message: "Server protection is unavailable" });
+      const target = req.body?.target;
+      if (level === "trailing" && value !== null &&
+          (typeof target !== "number" || !Number.isFinite(target) || target <= 0 ||
+           Math.abs(target * 100 - Math.round(target * 100)) > 1e-6 ||
+           Math.abs(value * 100 - Math.round(value * 100)) > 1e-6 || value < 0.01)) {
+        return res.status(400).json({ message: "A positive target and trailing step in paise are required" });
+      }
       try {
-        const members = await protection.exclusive(lot.symbol,
-          async () => lotLedger.setVirtualLevelGroup(account, lot.lotId, level, value));
+        const members = await protection.exclusive(lot.symbol, async () => {
+          if (level === "trailing") {
+            const current = lotLedger.get(account, lot.lotId);
+            if (!current || current.remainingQuantity <= 0) throw Object.assign(new Error("Active lot not found"), { status: 404 });
+            if (value !== null && !current.instrument) throw Object.assign(new Error("Lot instrument is unavailable for monitoring"), { status: 409 });
+            if (value !== null && protection.stops.get(lot.symbol, null)) {
+              throw Object.assign(new Error("A shared managed stop cannot be trailed for a single group"), { status: 409 });
+            }
+            return lotLedger.updateVirtualGroup(account, lot.lotId,
+              value === null ? { step: null } : { step: value, target: current.virtualTarget ?? target });
+          }
+          if (level === "target" && value === null && lot.virtualTargetTrailStep != null) {
+            throw Object.assign(new Error("Disable target trailing before removing its target"), { status: 409 });
+          }
+          return lotLedger.setVirtualLevelGroup(account, lot.lotId, level, value);
+        });
         notifyRiskChanged();
         return res.set("Cache-Control", "no-store").json({ lots: members });
       } catch (error) {
-        return res.status(error.status || 500).json({ message: error.status ? error.message : "Unable to update virtual SL" });
+        return res.status(error.status || 500).json({ message: error.status ? error.message : "Unable to update virtual level" });
       }
     });
 
@@ -322,6 +343,7 @@ const createFlattradeRouter = (
       const managed = protection.stopForLot(lot);
       const own = managed ? { ...lot, stopLoss: null, target: managed.step === null ? lot.target : null } :
         !lot.protectionEnabled ? { ...lot, stopLoss: null, target: null } : lot;
+      if (lot.virtualTargetTrailStep != null) own.target = null;
       const levels = effectiveLotLevels(own, parent, true);
       return { ...lot, ...levels, protectionEnabled: lot.protectionEnabled || parent?.status === "armed",
         monitor: parent?.status === "armed" ? parent.monitor : lot.monitor };
@@ -520,7 +542,7 @@ const createFlattradeRouter = (
       entry: lot.entryAveragePrice, mode: "static", slPrice: lot.virtualStopLoss, slPoints: null,
       targetPrice: null, trailPoints: null, rev: virtualRevision(lot), monitor: "server",
     });
-    const targetRevision = lot => `${lot.virtualTarget}|${lot.side}|${lot.remainingQuantity}|${lot.updatedAt}`;
+    const targetRevision = lot => `${lot.virtualTarget}|${lot.virtualTargetTrailStep}|${lot.side}|${lot.remainingQuantity}|${lot.updatedAt}`;
     const targetRule = lot => ({
       tsym: `@target:${lot.lotId}`, symbol: lot.symbol, instrument: lot.instrument, side: lot.side,
       entry: lot.entryAveragePrice, mode: "static", slPrice: null, slPoints: null,
@@ -528,7 +550,34 @@ const createFlattradeRouter = (
     });
     router.get("/risk/internal/lots", internal, (req, res) => {
       const parents = new Map<string, any>((riskStore?.list() ?? []).map((rule) => [rule.tsym, rule]));
-      const all = lotLedger.list(lotAccount());
+      const account = lotAccount();
+      for (const lot of lotLedger.list(account)) {
+        if (lot.virtualTrailPendingStop == null || !protection || protection.isBusy(lot.symbol)) continue;
+        const members = lotLedger.listBySymbol(account, lot.symbol).filter(member =>
+          member.positionId === lot.positionId && member.remainingQuantity > 0 &&
+          (lot.entryOrderId ? member.entryOrderId === lot.entryOrderId : member.lotId === lot.lotId));
+        const ids = new Set(members.map(member => member.lotId));
+        const stops = protection.stops.list(lot.symbol).filter(row =>
+          row.groupId === (lot.entryOrderId || `legacy:${lot.lotId}`) || row.lotId && ids.has(row.lotId));
+        const sign = lot.side === "long" ? 1 : -1;
+        if (members.length && members.every(member => member.status === "OPEN" && !member.executionIntentId) &&
+          stops.length && stops.reduce((sum, row) => sum + row.quantity - row.filledQuantity, 0) ===
+            members.reduce((sum, member) => sum + member.remainingQuantity, 0) &&
+          stops.every(row => row.state === "armed" && !row.pending &&
+            sign * (row.trigger - lot.virtualTrailPendingStop) >= 0)) {
+          lotLedger.updateVirtualGroup(account, lot.lotId, {
+            stop: lot.virtualTrailPendingStop, target: lot.virtualTrailPendingTarget,
+            pendingStop: null, pendingTarget: null,
+          }, true);
+          notifyRiskChanged();
+        } else if (stops.length && stops.every(row => row.state === "armed" && !row.pending &&
+          sign * (row.trigger - lot.virtualTrailPendingStop) < 0)) {
+          lotLedger.updateVirtualGroup(account, lot.lotId, { pendingStop: null, pendingTarget: null }, true);
+          console.warn("Target trailing broker stop was not advanced; waiting for a new qualifying quote", { symbol: lot.symbol });
+          notifyRiskChanged();
+        }
+      }
+      const all = lotLedger.list(account);
       const lots = (serverManagedAccount ? [] : all)
         .filter(lot => managedLots(lot.symbol) ||
           !protection?.stopForLot(lot) && !protection?.stops.get(lot.symbol, null))
@@ -547,9 +596,15 @@ const createFlattradeRouter = (
         groups.add(key);
         return true;
       }).map(targetRule);
+      const virtualLevelsRevision = createHash("sha256").update(JSON.stringify(
+        all.filter(lot => lot.remainingQuantity > 0)
+          .map(lot => [lot.lotId, lot.virtualStopLoss, lot.virtualTarget, lot.virtualTargetTrailStep,
+            lot.virtualTrailPendingStop, lot.virtualTrailPendingTarget])
+          .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+      )).digest("hex");
       res.set("Cache-Control", "no-store").json({ lots: [
         ...lots.map(lot => lotMonitorRule(lot, managedLots(lot.symbol) ? null : parents.get(lot.symbol))), ...virtual, ...targets,
-      ] });
+      ], virtualLevelsRevision });
     });
     router.post("/risk/internal/lots/trigger", internal, requireTradingEnabled, requireServerManagedTrading,
       async (req, res) => {
@@ -573,6 +628,47 @@ const createFlattradeRouter = (
               if (!lot || lot.virtualTarget == null || lot.status !== "OPEN" || lot.executionIntentId ||
                   targetRevision(lot) !== rev ||
                   (lot.side === "long" ? ltp < lot.virtualTarget : ltp > lot.virtualTarget)) return null;
+              if (lot.virtualTargetTrailStep != null) {
+                const sign = lot.side === "long" ? 1 : -1;
+                const step = Math.round(lot.virtualTargetTrailStep * 100);
+                const current = Math.round(lot.virtualTarget * 100);
+                const crossed = Math.floor((sign * (ltp * 100 - current) + 1e-8) / step);
+                const stop = (current + sign * crossed * step) / 100;
+                const target = (current + sign * (crossed + 1) * step) / 100;
+                if (!Number.isSafeInteger(step) || step <= 0 || !Number.isFinite(target) || target <= 0 ||
+                    lot.virtualStopLoss != null && sign * (stop - lot.virtualStopLoss) < 0) {
+                  throw Object.assign(new Error("Cannot advance target trailing without weakening the stop or creating an invalid target"), { status: 409 });
+                }
+                const members = lotLedger.listBySymbol(account, lot.symbol).filter(member =>
+                  member.positionId === lot.positionId && member.remainingQuantity > 0 &&
+                  (lot.entryOrderId ? member.entryOrderId === lot.entryOrderId : member.lotId === lot.lotId));
+                const ids = new Set(members.map(member => member.lotId));
+                const stops = protection.stops.list(lot.symbol).filter(row =>
+                  row.groupId === (lot.entryOrderId || `legacy:${lot.lotId}`) || row.lotId && ids.has(row.lotId));
+                if (protection.stops.get(lot.symbol, null)) {
+                  throw Object.assign(new Error("Shared managed stop cannot be trailed for a single group"), { status: 409 });
+                }
+                if (stops.length) {
+                  if (stops.some(row => row.state !== "armed" || row.pending || row.partial ||
+                      row.side !== lot.side) ||
+                      stops.reduce((sum, row) => sum + row.quantity - row.filledQuantity, 0) !==
+                        members.reduce((sum, member) => sum + member.remainingQuantity, 0)) {
+                    throw Object.assign(new Error("Broker stop is unconfirmed or does not cover the group"), { status: 409 });
+                  }
+                  await protection.load(lot.symbol);
+                  lotLedger.updateVirtualGroup(account, id, { pendingStop: stop, pendingTarget: target }, true);
+                  for (const row of stops) {
+                    if (sign * (row.trigger - stop) < 0) {
+                      await protection.stops.edit(row, { trigger: stop, ...(row.target != null && { target }) });
+                    }
+                  }
+                  return { trailing: "awaiting_broker_confirmation" };
+                }
+                lotLedger.updateVirtualGroup(account, id, {
+                  stop, target, pendingStop: null, pendingTarget: null,
+                }, true);
+                return { trailing: "advanced" };
+              }
               if (riskStore?.getExitOrderId(account, lot.symbol) || lotLedger.listBySymbol(account, lot.symbol).some(member =>
                 member.executionIntentId && ["EXIT_PENDING", "EXIT_PARTIALLY_FILLED"].includes(member.status))) {
                 throw Object.assign(new Error("An exit is already in progress"), { status: 409 });

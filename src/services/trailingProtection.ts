@@ -417,7 +417,10 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
     ownsSymbol: (symbol: string) => stops.list(symbol).length > 0,
     canAdvance(row) {
       const rule = store.get(row.symbol);
+      const members = lots.listBySymbol(account, row.symbol).filter(lot =>
+        row.groupId ? groupIdFor(lot) === row.groupId : row.lotId === lot.lotId);
       return Date.now() - (verifiedAt.get(row.id) ?? 0) < 15_000 &&
+        !members.some(lot => lot.remainingQuantity > 0 && lot.virtualTargetTrailStep != null) &&
         row.step !== null && row.target !== null &&
         (rule ? rule.status === "armed" : row.lotId != null);
     },

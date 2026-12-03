@@ -8,7 +8,8 @@ const LOT_COLUMNS = `lot_id, position_id, account, symbol, exchange, product_typ
   status, legacy, entry_timestamp, exit_timestamp, protection_enabled, highest_favourable_price,
   trailing_activation_threshold, trailing_distance, trailing_step, trailing_active,
   execution_intent_id, reserved_quantity, broker_order_id, execution_message,
-  protection_state, instrument, monitor, virtual_stop_loss, virtual_target, broker_exit_filled, broker_exit_value, created_at, updated_at`;
+  protection_state, instrument, monitor, virtual_stop_loss, virtual_target, virtual_target_trail_step,
+  virtual_trail_pending_stop, virtual_trail_pending_target, broker_exit_filled, broker_exit_value, created_at, updated_at`;
 
 function createLotLedger(directory) {
   if (!directory || !path.isAbsolute(directory)) {
@@ -59,6 +60,9 @@ function createLotLedger(directory) {
     monitor TEXT NOT NULL DEFAULT 'server',
     virtual_stop_loss REAL,
     virtual_target REAL,
+    virtual_target_trail_step REAL,
+    virtual_trail_pending_stop REAL,
+    virtual_trail_pending_target REAL,
     broker_exit_filled INTEGER NOT NULL DEFAULT 0,
     broker_exit_value REAL NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
@@ -80,6 +84,9 @@ function createLotLedger(directory) {
     monitor: "ALTER TABLE lot_position ADD COLUMN monitor TEXT NOT NULL DEFAULT 'server'",
     virtual_stop_loss: "ALTER TABLE lot_position ADD COLUMN virtual_stop_loss REAL",
     virtual_target: "ALTER TABLE lot_position ADD COLUMN virtual_target REAL",
+    virtual_target_trail_step: "ALTER TABLE lot_position ADD COLUMN virtual_target_trail_step REAL",
+    virtual_trail_pending_stop: "ALTER TABLE lot_position ADD COLUMN virtual_trail_pending_stop REAL",
+    virtual_trail_pending_target: "ALTER TABLE lot_position ADD COLUMN virtual_trail_pending_target REAL",
     broker_exit_filled: "ALTER TABLE lot_position ADD COLUMN broker_exit_filled INTEGER NOT NULL DEFAULT 0",
     broker_exit_value: "ALTER TABLE lot_position ADD COLUMN broker_exit_value REAL NOT NULL DEFAULT 0",
   };
@@ -107,8 +114,9 @@ function createLotLedger(directory) {
     protection_enabled, highest_favourable_price, trailing_activation_threshold,
     trailing_distance, trailing_step, trailing_active, execution_intent_id,
     reserved_quantity, broker_order_id, execution_message, protection_state,
-    instrument, monitor, virtual_stop_loss, virtual_target, broker_exit_filled, broker_exit_value, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    instrument, monitor, virtual_stop_loss, virtual_target, virtual_target_trail_step,
+    virtual_trail_pending_stop, virtual_trail_pending_target, broker_exit_filled, broker_exit_value, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(lot_id) DO UPDATE SET position_id=excluded.position_id,
     quantity=excluded.quantity, remaining_quantity=excluded.remaining_quantity,
     entry_order_id=excluded.entry_order_id, entry_average_price=excluded.entry_average_price,
@@ -133,6 +141,9 @@ function createLotLedger(directory) {
     monitor=excluded.monitor,
     virtual_stop_loss=excluded.virtual_stop_loss,
     virtual_target=excluded.virtual_target,
+    virtual_target_trail_step=excluded.virtual_target_trail_step,
+    virtual_trail_pending_stop=excluded.virtual_trail_pending_stop,
+    virtual_trail_pending_target=excluded.virtual_trail_pending_target,
     broker_exit_filled=excluded.broker_exit_filled,
     broker_exit_value=excluded.broker_exit_value,
     updated_at=excluded.updated_at`);
@@ -175,6 +186,9 @@ function createLotLedger(directory) {
     monitor: row.monitor,
     virtualStopLoss: row.virtual_stop_loss,
     virtualTarget: row.virtual_target,
+    virtualTargetTrailStep: row.virtual_target_trail_step,
+    virtualTrailPendingStop: row.virtual_trail_pending_stop,
+    virtualTrailPendingTarget: row.virtual_trail_pending_target,
     brokerExitFilled: row.broker_exit_filled,
     brokerExitValue: row.broker_exit_value,
     createdAt: row.created_at,
@@ -285,6 +299,9 @@ function createLotLedger(directory) {
         lot.monitor === "ui" ? "ui" : "server",
         lot.virtualStopLoss == null ? null : Number(lot.virtualStopLoss),
         lot.virtualTarget == null ? null : Number(lot.virtualTarget),
+        lot.virtualTargetTrailStep == null ? null : Number(lot.virtualTargetTrailStep),
+        lot.virtualTrailPendingStop == null ? null : Number(lot.virtualTrailPendingStop),
+        lot.virtualTrailPendingTarget == null ? null : Number(lot.virtualTrailPendingTarget),
         Number(lot.brokerExitFilled) || 0,
         Number(lot.brokerExitValue) || 0,
         lot.createdAt || now, now,
@@ -316,7 +333,10 @@ function createLotLedger(directory) {
         WHERE account = ? AND lot_id = ?`).run(...values);
       return result.changes ? this.get(account, lotId) : existing;
     },
-    setVirtualLevelGroup(account: string, lotId: string, field: "stop" | "target", value: number | null) {
+    updateVirtualGroup(account: string, lotId: string, patch: {
+      stop?: number | null; target?: number | null; step?: number | null;
+      pendingStop?: number | null; pendingTarget?: number | null;
+    }, allowPending = false) {
       db.exec("BEGIN IMMEDIATE");
       try {
         const anchor = this.get(account, lotId);
@@ -327,11 +347,16 @@ function createLotLedger(directory) {
         if (members.some(lot => lot.executionIntentId || ["EXIT_PENDING", "EXIT_PARTIALLY_FILLED"].includes(lot.status))) {
           throw Object.assign(new Error("Lot exit is in progress"), { status: 409 });
         }
-        const column = field === "stop" ? "virtual_stop_loss" : "virtual_target";
-        const update = db.prepare(`UPDATE lot_position SET ${column}=?, updated_at=?
+        if (!allowPending && members.some(lot => lot.virtualTrailPendingStop != null)) {
+          throw Object.assign(new Error("Target trailing is awaiting broker stop reconciliation"), { status: 409 });
+        }
+        const columns = { stop: "virtual_stop_loss", target: "virtual_target", step: "virtual_target_trail_step",
+          pendingStop: "virtual_trail_pending_stop", pendingTarget: "virtual_trail_pending_target" };
+        const entries = Object.entries(patch);
+        const update = db.prepare(`UPDATE lot_position SET ${entries.map(([key]) => `${columns[key]}=?`).join(", ")}, updated_at=?
           WHERE account=? AND lot_id=?`);
         for (const member of members) {
-          update.run(value, Math.max(Date.now(), member.updatedAt + 1), account, member.lotId);
+          update.run(...entries.map(([, value]) => value), Math.max(Date.now(), member.updatedAt + 1), account, member.lotId);
         }
         db.exec("COMMIT");
         return members.map(member => this.get(account, member.lotId));
@@ -339,6 +364,9 @@ function createLotLedger(directory) {
         db.exec("ROLLBACK");
         throw error;
       }
+    },
+    setVirtualLevelGroup(account: string, lotId: string, field: "stop" | "target", value: number | null) {
+      return this.updateVirtualGroup(account, lotId, { [field]: value });
     },
     reserveExit(account, lotId, intentId, message = "Exit quantity reserved before broker submission") {
       const now = Date.now();

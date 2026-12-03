@@ -105,7 +105,7 @@ function fixture(t) {
     await scheduler.runOnce();
     await scheduler.runOnce();
   };
-  return { request, internal, entry, cycle: () => scheduler.runOnce(), status: () => scheduler.getStatus(),
+  return { dir, request, internal, entry, cycle: () => scheduler.runOnce(), status: () => scheduler.getStatus(),
     writes, orders, positions, trades, store, lots, protection };
 }
 
@@ -135,6 +135,165 @@ test("virtual SL is separate from the broker stop and can be removed without can
   assert.deepEqual(f.lots.listBySymbol(session.userid, symbol).map(item => item.virtualStopLoss), [null, null]);
   assert.equal(f.writes.length, writes);
   assert.equal(f.orders[1].prctyp, "SL-LMT");
+});
+
+test("virtual level change revision includes suspended stops, targets and removals", async t => {
+  const f = fixture(t);
+  await f.entry();
+  const [lot] = f.lots.listBySymbol(session.userid, symbol);
+  const revision = async () => (await f.internal("GET", "lots")).body.virtualLevelsRevision;
+  const initial = await revision();
+  assert.equal(typeof initial, "string");
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-stop`, { value: 85 });
+  const withStop = await revision();
+  assert.notEqual(withStop, initial);
+  assert.equal((await f.internal("GET", "lots")).body.lots.some(rule => rule.tsym.startsWith("@virtual:")), false);
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-target`, { value: 120 });
+  const withTarget = await revision();
+  assert.notEqual(withTarget, withStop);
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-stop`, { value: null });
+  assert.notEqual(await revision(), withTarget);
+  assert.equal(await revision(), await revision());
+});
+
+test("group target trailing catches up without exiting and disabling restores fixed target", async t => {
+  const f = fixture(t);
+  const [lot] = addUnprotectedLots(f);
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-target`, { value: 120 });
+  const [fixedRule] = (await f.internal("GET", "lots")).body.lots;
+  assert.equal((await f.request("PATCH", `/lots/${lot.lotId}/virtual-trailing`, { value: 10, target: 125 })).status, 200);
+  assert.equal((await f.internal("POST", "lots/trigger", {
+    lotId: fixedRule.tsym, rev: fixedRule.rev, reason: "Target", quoteAt: Date.now(), ltp: 120,
+  })).body.handled, false);
+  const reopened = createLotLedger(f.dir);
+  try {
+    assert.deepEqual(reopened.listBySymbol(session.userid, symbol).map(item => item.virtualTargetTrailStep), [10, 10]);
+    assert.deepEqual(reopened.listBySymbol(session.userid, symbol).map(item => item.virtualTarget), [120, 120]);
+  } finally {
+    reopened.close();
+  }
+  const [rule] = (await f.internal("GET", "lots")).body.lots;
+  const tick = { lotId: rule.tsym, rev: rule.rev, reason: "Target", quoteAt: Date.now(), ltp: 145 };
+  assert.equal((await f.internal("POST", "lots/trigger", tick)).body.trailing, "advanced");
+  assert.deepEqual(f.lots.listBySymbol(session.userid, symbol).map(item =>
+    [item.virtualStopLoss, item.virtualTarget, item.virtualTargetTrailStep]), [[140, 150, 10], [140, 150, 10]]);
+  assert.equal(f.writes.length, 0);
+  assert.equal((await f.internal("POST", "lots/trigger", tick)).body.handled, false);
+  assert.equal((await f.request("PATCH", `/lots/${lot.lotId}/virtual-trailing`, { value: null })).status, 200);
+  const fixed = (await f.internal("GET", "lots")).body.lots.find(item => item.tsym.startsWith("@target:"));
+  assert.equal((await f.internal("POST", "lots/trigger", {
+    lotId: fixed.tsym, rev: fixed.rev, reason: "Target", quoteAt: Date.now(), ltp: 150,
+  })).body.handled, true);
+  assert.equal(f.writes.filter(write => write.action === "PlaceOrder").length, 2);
+});
+
+test("target trailing advances at the exact target and exits only after the new SL is hit", async t => {
+  const f = fixture(t);
+  const [lot] = addUnprotectedLots(f);
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-trailing`, { value: 10, target: 120 });
+  const target = (await f.internal("GET", "lots")).body.lots.find(rule => rule.tsym.startsWith("@target:"));
+  const hit = await f.internal("POST", "lots/trigger", {
+    lotId: target.tsym, rev: target.rev, reason: "Target", quoteAt: Date.now(), ltp: 120,
+  });
+  assert.equal(hit.body.trailing, "advanced");
+  assert.deepEqual(f.lots.listBySymbol(session.userid, symbol).map(member =>
+    [member.virtualStopLoss, member.virtualTarget]), [[120, 130], [120, 130]]);
+  assert.equal(f.writes.length, 0);
+
+  const stop = (await f.internal("GET", "lots")).body.lots.find(rule => rule.tsym === `@virtual:${lot.lotId}`);
+  assert.equal((await f.internal("POST", "lots/trigger", {
+    lotId: stop.tsym, rev: stop.rev, reason: "Stop-loss", quoteAt: Date.now(), ltp: 120,
+  })).body.handled, true);
+  assert.deepEqual(f.writes.map(order => [order.action, order.prctyp, order.trantype, order.qty]),
+    [["PlaceOrder", "LMT", "S", "75"]]);
+});
+
+test("short group target trailing moves stop and target down without selling", async t => {
+  const f = fixture(t);
+  const [lot] = addUnprotectedLots(f, "short");
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-trailing`, { value: 10, target: 80 });
+  const [rule] = (await f.internal("GET", "lots")).body.lots;
+  assert.equal((await f.internal("POST", "lots/trigger", {
+    lotId: rule.tsym, rev: rule.rev, reason: "Target", quoteAt: Date.now(), ltp: 59,
+  })).body.trailing, "advanced");
+  assert.deepEqual(f.lots.listBySymbol(session.userid, symbol).map(item =>
+    [item.virtualStopLoss, item.virtualTarget]), [[60, 50], [60, 50]]);
+  assert.equal(f.writes.length, 0);
+});
+
+test("trailing modifies an owned broker stop and advances levels only after confirmation", async t => {
+  const f = fixture(t);
+  await f.entry();
+  const [lot] = f.lots.listBySymbol(session.userid, symbol);
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-trailing`, { value: 10, target: 120 });
+  const riskRules = (await f.internal("GET", "rules")).body.rules;
+  assert.equal(riskRules.length, 0, "the older broker milestone must not race the group target");
+  const [rule] = (await f.internal("GET", "lots")).body.lots.filter(item => item.tsym.startsWith("@target:"));
+  const writes = f.writes.length;
+  assert.equal((await f.internal("POST", "lots/trigger", {
+    lotId: rule.tsym, rev: rule.rev, reason: "Target", quoteAt: Date.now(), ltp: 135,
+  })).body.trailing, "awaiting_broker_confirmation");
+  assert.equal(f.writes.length, writes + 1);
+  assert.equal(f.writes.at(-1).action, "ModifyOrder");
+  assert.equal(f.writes.at(-1).trgprc, "130.00");
+  assert.equal(f.lots.get(session.userid, lot.lotId).virtualTarget, 120);
+  assert.equal(f.lots.get(session.userid, lot.lotId).virtualStopLoss, null);
+  assert.equal((await f.request("PATCH", `/lots/${lot.lotId}/virtual-trailing`, { value: null })).status, 409);
+  await f.cycle();
+  await f.internal("GET", "lots");
+  assert.deepEqual(f.lots.listBySymbol(session.userid, symbol).map(item =>
+    [item.virtualStopLoss, item.virtualTarget, item.virtualTrailPendingStop]), [[130, 140, null], [130, 140, null]]);
+});
+
+test("manual broker stop is left unchanged during virtual target trailing", async t => {
+  const f = fixture(t);
+  const [lot] = addUnprotectedLots(f);
+  f.orders.push({ ...bookPosition, norenordno: "manual", trantype: "S",
+    prctyp: "SL-LMT", qty: "150", status: "TRIGGER_PENDING", fillshares: "0" });
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-trailing`, { value: 10, target: 120 });
+  const [rule] = (await f.internal("GET", "lots")).body.lots;
+  assert.equal((await f.internal("POST", "lots/trigger", {
+    lotId: rule.tsym, rev: rule.rev, reason: "Target", quoteAt: Date.now(), ltp: 120,
+  })).body.trailing, "advanced");
+  assert.equal(f.orders[1].status, "TRIGGER_PENDING");
+  assert.equal(f.writes.length, 0);
+});
+
+test("target trailing never weakens an existing virtual stop", async t => {
+  const f = fixture(t);
+  const [lot] = addUnprotectedLots(f);
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-stop`, { value: 125 });
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-trailing`, { value: 10, target: 120 });
+  const rule = (await f.internal("GET", "lots")).body.lots.find(item => item.tsym.startsWith("@target:"));
+  const result = await f.internal("POST", "lots/trigger", {
+    lotId: rule.tsym, rev: rule.rev, reason: "Target", quoteAt: Date.now(), ltp: 120,
+  });
+  assert.equal(result.status, 409);
+  assert.equal(f.lots.get(session.userid, lot.lotId).virtualStopLoss, 125);
+  assert.equal(f.writes.length, 0);
+});
+
+test("uncertain broker stop modifications remain pending and are not submitted twice", async t => {
+  const f = fixture(t);
+  await f.entry();
+  const [lot] = f.lots.listBySymbol(session.userid, symbol);
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-trailing`, { value: 10, target: 120 });
+  const rule = (await f.internal("GET", "lots")).body.lots.find(item => item.tsym.startsWith("@target:"));
+  const original = axios.post;
+  let modifications = 0;
+  axios.post = async (url, payload, ...rest) => {
+    if (url.endsWith("/ModifyOrder")) {
+      modifications++;
+      throw Object.assign(new Error("timeout"), { code: "ETIMEDOUT" });
+    }
+    return original(url, payload, ...rest);
+  };
+  const tick = { lotId: rule.tsym, rev: rule.rev, reason: "Target", quoteAt: Date.now(), ltp: 120 };
+  assert.equal((await f.internal("POST", "lots/trigger", tick)).status, 502);
+  const next = (await f.internal("GET", "lots")).body.lots.find(item => item.tsym.startsWith("@target:"));
+  assert.equal((await f.internal("POST", "lots/trigger", { ...tick, rev: next.rev })).status, 409);
+  assert.equal(modifications, 1);
+  assert.equal(f.lots.get(session.userid, lot.lotId).virtualTrailPendingStop, 120);
 });
 
 test("independent target submits tracked exits for its whole group without an SL-LMT", async t => {

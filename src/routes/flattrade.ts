@@ -1403,7 +1403,9 @@ const createFlattradeRouter = (
         const trigger = Number(jData.trgprc);
         const limit = Number(jData.prc);
         if (!/^\d+(?:\.\d+)?$/.test(String(jData.trgprc)) || !Number.isFinite(trigger) || trigger <= 0 ||
-            (jData.trantype === "S" ? limit > trigger : limit < trigger)) {
+            (jData.trantype === "S"
+              ? limit > trigger
+              : limit < trigger && Number((trigger - limit).toFixed(2)) !== 1)) {
           return res.status(400).json({ message: "Invalid SL-LMT trigger or limit price" });
         }
         const submitted: Array<{ orderId: string; quantity: number; operation: string }> = [];

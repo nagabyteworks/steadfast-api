@@ -600,10 +600,11 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
       const { settings } = entry;
       const fills = trades.filter(t => t.norenordno === entry.orderId && t.tsym === entry.symbol);
       const finish = () => store.forgetEntry(account, entry.orderId);
-      if (!fills.length || !position) {
+      if (!fills.length) {
         if (getOrderState(matchingOrder) === "final") finish();
         return;
       }
+      if (!position) throw conflict("Entry has fills but its open position is not yet verified");
       const ctx = await contractInfo(context(position, trades, orders));
       const sign = ctx.opening.side === "long" ? 1 : -1;
       if (matchingOrder.trantype !== (sign > 0 ? "B" : "S")) { finish(); return; }
@@ -611,9 +612,29 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
       if (!fills.some(fill => fill.fltm >= firstFill.fltm)) { finish(); return; }
       let rule = store.get(entry.symbol);
       if (settings.resizeOnly && (!stops.list(entry.symbol).length || !rule)) { finish(); return; }
+      if (rule && rule.status !== "closed" && !store.matchesLifecycle(account, position, ctx.opening, rule)) {
+        throw conflict("Entry lifecycle changed before protection was armed");
+      }
+      const entryGroups = groups(openLots(ctx).filter(l => l.entryOrderId === entry.orderId));
+      if (!settings.resizeOnly) {
+        for (const group of entryGroups) {
+          const stop = Math.max(0.05, rounded(group.anchor.entryAveragePrice - sign * settings.stopPoints));
+          const target = rounded(group.anchor.entryAveragePrice + sign * settings.targetPoints);
+          if (!Number.isFinite(stop) || !Number.isFinite(target) || target <= 0 ||
+              Math.round(settings.trailPoints * 100) <= 0) {
+            throw conflict("Cannot initialize virtual protection from the entry fill and configured distances");
+          }
+          lots.initializeVirtualEntryGroup(account, group.anchor.lotId, {
+            stop, target, step: settings.trailPoints,
+          });
+        }
+      }
       if (!rule || rule.status === "closed") {
         if (!rule) store.clearMissingConfiguration(account, entry.symbol);
         const price = ctx.opening.openingPrice;
+        if (rounded(price - sign * settings.stopPoints) <= 0) {
+          throw conflict("Configured broker SL trigger is not positive; virtual levels are saved but broker protection needs attention");
+        }
         const fresh = validateRule(entry.symbol, { instrument: `${position.exch}|${position.token}`, side: ctx.opening.side,
           entry: price, mode: settings.targetTrailing === false ? "static" : "target_trail",
           slPrice: rounded(price - sign * settings.stopPoints),
@@ -622,22 +643,14 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
         rule = store.saveDefault(account, position.prd, ctx.opening, fresh, rule?.rev ?? null);
       }
       if (!store.matchesLifecycle(account, position, ctx.opening, rule)) throw conflict("Entry lifecycle changed before protection was armed");
-      if (rule.status === "reconciliation_required" || stops.list(entry.symbol).some(r => r.pending || r.partial)) return;
+      if (rule.status === "reconciliation_required") {
+        if (getOrderState(matchingOrder) === "final") finish();
+        return;
+      }
+      if (stops.list(entry.symbol).some(r => r.pending || r.partial)) return;
       store.setLotWise(account, entry.symbol, true);
       if (brokerEnabled(entry.symbol)) {
-        const orderLots = openLots(ctx).filter(l => l.entryOrderId === entry.orderId);
-        for (const group of groups(orderLots)) {
-          if (!settings.resizeOnly) {
-            const stop = Math.max(0.05, rounded(group.anchor.entryAveragePrice - sign * settings.stopPoints));
-            const target = rounded(group.anchor.entryAveragePrice + sign * settings.targetPoints);
-            if (!Number.isFinite(stop) || !Number.isFinite(target) || target <= 0 ||
-                Math.round(settings.trailPoints * 100) <= 0) {
-              throw conflict("Cannot initialize virtual protection from the entry fill and configured distances");
-            }
-            lots.initializeVirtualEntryGroup(account, group.anchor.lotId, {
-              stop, target, step: settings.trailPoints,
-            });
-          }
+        for (const group of entryGroups) {
           const prior = stops.list(entry.symbol).find(row =>
             row.groupId === group.groupId || group.members.some(lot => row.lotId === lot.lotId));
           if (!prior && group.members.some(lot => store.lotOptedOut(account, lot.lotId, ctx.lifecycle))) continue;

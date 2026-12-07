@@ -307,7 +307,13 @@ function createReconciliationService({
             await protection.exclusive(entry.symbol, () => protection.onEntry(entry, matching[0], trades, orders));
           } catch (error) {
             protectionErrors.set(entry.symbol, `Broker SL-LMT not confirmed: ${error.status ? error.message : "verify order and fill history"}`);
-            if (error.status === 502 || error.status === 400) store.forgetEntry(account, entry.orderId);
+            const order = orders.find(item => item.norenordno === entry.orderId && item.tsym === entry.symbol);
+            const awaitingFills = order && getOrderState(order) !== "final" &&
+              lotLedger?.listBySymbol(account, entry.symbol).some(lot =>
+                lot.entryOrderId === entry.orderId && lot.virtualDefaultsInitialized);
+            if ((error.status === 502 || error.status === 400) && !awaitingFills) {
+              store.forgetEntry(account, entry.orderId);
+            }
           }
         }
       }
@@ -598,8 +604,17 @@ function createReconciliationService({
       }
     }
 
+    for (const [tsym] of protectionErrors) {
+      if (!openBySymbol.has(tsym)) {
+        positionStatuses[tsym] = "RECOVERING";
+        discrepancies++;
+        unresolved++;
+      }
+    }
+
     for (const rule of rules) {
       if (openBySymbol.has(rule.tsym)) continue;
+      if (protectionErrors.has(rule.tsym)) continue;
       if (protection?.ownsSymbol(rule.tsym)) {
         positionStatuses[rule.tsym] = "ACTION REQUIRED";
         unresolved++;

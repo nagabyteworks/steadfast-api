@@ -133,6 +133,110 @@ test("filled managed entries initialize virtual SL and trailing target for their
   assert.equal((await f.internal("GET", "lots")).body.lots.filter(rule => rule.tsym.startsWith("@virtual:")).length, 0);
 });
 
+test("a filled entry keeps its defaults until the position book catches up", async t => {
+  const f = fixture(t);
+  const submitted = await f.request("POST", "/placeOrder", {
+    exch: "NFO", tsym: symbol, prd: "M", trantype: "B", prctyp: "LMT",
+    prc: "100", ret: "DAY", qty: "75",
+  }, { "x-steadfast-target-trail": JSON.stringify(settings) });
+  assert.equal(submitted.status, 200);
+  Object.assign(f.orders[0], { status: "COMPLETE", fillshares: "75" });
+  f.trades.push({ ...bookPosition, norenordno: "1", flid: "F1", flqty: "75", flprc: "100",
+    fltm: "01-12-2026 09:20:00", trantype: "B" });
+  await f.cycle();
+  assert.equal(f.store.trailingEntries(session.userid).length, 1);
+  assert.equal(f.lots.listBySymbol(session.userid, symbol).length, 0);
+  assert.equal(f.status().currentStatus, "unresolved");
+  assert.equal(f.status().positions[symbol], "RECOVERING");
+
+  f.positions.push({ ...bookPosition, netqty: "75", daybuyqty: "75" });
+  await f.cycle();
+  const [lot] = (await f.request("GET", "/lots")).body.lots;
+  assert.deepEqual([lot.virtualStopLoss, lot.virtualTarget, lot.virtualTargetTrailStep], [90, 120, 10]);
+});
+
+test("each additional managed entry gets its own fill-based virtual defaults", async t => {
+  const f = fixture(t);
+  await f.entry(75);
+  const secondSettings = { ...settings, stopPoints: 12, targetPoints: 30, trailPoints: 5 };
+  const submitted = await f.request("POST", "/placeOrder", {
+    exch: "NFO", tsym: symbol, prd: "M", trantype: "B", prctyp: "LMT",
+    prc: "125", ret: "DAY", qty: "75",
+  }, { "x-steadfast-target-trail": JSON.stringify(secondSettings) });
+  assert.equal(submitted.status, 200);
+  const second = f.orders.find(order => order.norenordno === submitted.body.norenordno);
+  Object.assign(second, { status: "COMPLETE", fillshares: "75" });
+  Object.assign(f.positions[0], { netqty: "150", daybuyqty: "150" });
+  f.trades.push({ ...bookPosition, norenordno: second.norenordno, flid: "F2", flqty: "75", flprc: "125",
+    fltm: "01-12-2026 09:21:00", trantype: "B" });
+  await f.cycle();
+  await f.cycle();
+  const groups = (await f.request("GET", "/lots")).body.lots;
+  assert.deepEqual(groups.map(lot => [lot.entryOrderId, lot.virtualStopLoss, lot.virtualTarget, lot.virtualTargetTrailStep]),
+    [["1", 90, 120, 10], [second.norenordno, 113, 155, 5]]);
+});
+
+test("low-premium fills retain virtual defaults when the broker stop cannot be placed", async t => {
+  const f = fixture(t);
+  const lowSettings = { ...settings, targetPoints: 10 };
+  const response = await f.request("POST", "/placeOrder", {
+    exch: "NFO", tsym: symbol, prd: "M", trantype: "B", prctyp: "LMT",
+    prc: "2.15", ret: "DAY", qty: "150",
+  }, { "x-steadfast-target-trail": JSON.stringify(lowSettings) });
+  assert.equal(response.status, 200);
+  f.positions.push({ ...bookPosition, netqty: "75", daybuyqty: "75", lp: "2.10" });
+  Object.assign(f.orders[0], { status: "OPEN", fillshares: "75" });
+  f.trades.push({ ...bookPosition, norenordno: "1", flid: "F1", flqty: "75", flprc: "2.15",
+    fltm: "01-12-2026 09:20:00", trantype: "B" });
+  await f.cycle();
+  const [first] = f.lots.listBySymbol(session.userid, symbol);
+  assert.deepEqual([first.virtualStopLoss, first.virtualTarget, first.virtualTargetTrailStep], [0.05, 12.15, 10]);
+  const [displayed] = (await f.request("GET", "/lots")).body.lots;
+  assert.deepEqual([displayed.virtualStopLoss, displayed.virtualTarget, displayed.virtualTargetTrailStep], [0.05, 12.15, 10]);
+  assert.equal(f.writes.length, 1, "an invalid broker stop must not be submitted");
+  assert.equal(f.status().positions[symbol], "ACTION REQUIRED");
+  const internal = (await f.internal("GET", "lots")).body.lots;
+  assert.equal(internal.filter(rule => rule.tsym.startsWith("@virtual:")).length, 1);
+  assert.equal(internal.filter(rule => rule.tsym.startsWith("@target:")).length, 1);
+
+  assert.equal((await f.request("PATCH", `/lots/${first.lotId}/virtual-target`, { value: 15 })).status, 200);
+  Object.assign(f.positions[0], { netqty: "150", daybuyqty: "150" });
+  Object.assign(f.orders[0], { status: "COMPLETE", fillshares: "150" });
+  f.trades.push({ ...bookPosition, norenordno: "1", flid: "F2", flqty: "75", flprc: "2.20",
+    fltm: "01-12-2026 09:21:00", trantype: "B" });
+  await f.cycle();
+  assert.deepEqual(f.lots.listBySymbol(session.userid, symbol).map(lot =>
+    [lot.virtualStopLoss, lot.virtualTarget, lot.virtualTargetTrailStep]), [[0.05, 15, 10], [0.05, 15, 10]]);
+  assert.equal(f.writes.length, 1);
+});
+
+test("partial fills retain virtual defaults when the broker stop limit is invalid", async t => {
+  const f = fixture(t);
+  const response = await f.request("POST", "/placeOrder", {
+    exch: "NFO", tsym: symbol, prd: "M", trantype: "B", prctyp: "LMT",
+    prc: "10.50", ret: "DAY", qty: "150",
+  }, { "x-steadfast-target-trail": JSON.stringify(settings) });
+  assert.equal(response.status, 200);
+  f.positions.push({ ...bookPosition, netqty: "75", daybuyqty: "75", lp: "10.50" });
+  Object.assign(f.orders[0], { status: "OPEN", fillshares: "75" });
+  f.trades.push({ ...bookPosition, norenordno: "1", flid: "F1", flqty: "75", flprc: "10.50",
+    fltm: "01-12-2026 09:20:00", trantype: "B" });
+  await f.cycle();
+  const [lot] = f.lots.listBySymbol(session.userid, symbol);
+  assert.deepEqual([lot.virtualStopLoss, lot.virtualTarget, lot.virtualTargetTrailStep], [0.5, 30.5, 10]);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.status().positions[symbol], "ACTION REQUIRED");
+  assert.equal((await f.request("PATCH", `/lots/${lot.lotId}/virtual-target`, { value: 35 })).status, 200);
+  Object.assign(f.positions[0], { netqty: "150", daybuyqty: "150" });
+  Object.assign(f.orders[0], { status: "COMPLETE", fillshares: "150" });
+  f.trades.push({ ...bookPosition, norenordno: "1", flid: "F2", flqty: "75", flprc: "10.55",
+    fltm: "01-12-2026 09:21:00", trantype: "B" });
+  await f.cycle();
+  assert.deepEqual(f.lots.listBySymbol(session.userid, symbol).map(member =>
+    [member.virtualStopLoss, member.virtualTarget, member.virtualTargetTrailStep]), [[0.5, 35, 10], [0.5, 35, 10]]);
+  assert.equal(f.writes.length, 1);
+});
+
 test("short entries initialize levels in the opposite direction", async t => {
   const f = fixture(t);
   await f.entry(150, settings, true, "short");

@@ -9,7 +9,8 @@ const LOT_COLUMNS = `lot_id, position_id, account, symbol, exchange, product_typ
   trailing_activation_threshold, trailing_distance, trailing_step, trailing_active,
   execution_intent_id, reserved_quantity, broker_order_id, execution_message,
   protection_state, instrument, monitor, virtual_stop_loss, virtual_target, virtual_target_trail_step,
-  virtual_trail_pending_stop, virtual_trail_pending_target, broker_exit_filled, broker_exit_value, created_at, updated_at`;
+  virtual_trail_pending_stop, virtual_trail_pending_target, virtual_defaults_initialized,
+  broker_exit_filled, broker_exit_value, created_at, updated_at`;
 
 function createLotLedger(directory) {
   if (!directory || !path.isAbsolute(directory)) {
@@ -63,6 +64,7 @@ function createLotLedger(directory) {
     virtual_target_trail_step REAL,
     virtual_trail_pending_stop REAL,
     virtual_trail_pending_target REAL,
+    virtual_defaults_initialized INTEGER NOT NULL DEFAULT 0,
     broker_exit_filled INTEGER NOT NULL DEFAULT 0,
     broker_exit_value REAL NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
@@ -87,6 +89,7 @@ function createLotLedger(directory) {
     virtual_target_trail_step: "ALTER TABLE lot_position ADD COLUMN virtual_target_trail_step REAL",
     virtual_trail_pending_stop: "ALTER TABLE lot_position ADD COLUMN virtual_trail_pending_stop REAL",
     virtual_trail_pending_target: "ALTER TABLE lot_position ADD COLUMN virtual_trail_pending_target REAL",
+    virtual_defaults_initialized: "ALTER TABLE lot_position ADD COLUMN virtual_defaults_initialized INTEGER NOT NULL DEFAULT 0",
     broker_exit_filled: "ALTER TABLE lot_position ADD COLUMN broker_exit_filled INTEGER NOT NULL DEFAULT 0",
     broker_exit_value: "ALTER TABLE lot_position ADD COLUMN broker_exit_value REAL NOT NULL DEFAULT 0",
   };
@@ -189,6 +192,7 @@ function createLotLedger(directory) {
     virtualTargetTrailStep: row.virtual_target_trail_step,
     virtualTrailPendingStop: row.virtual_trail_pending_stop,
     virtualTrailPendingTarget: row.virtual_trail_pending_target,
+    virtualDefaultsInitialized: Boolean(row.virtual_defaults_initialized),
     brokerExitFilled: row.broker_exit_filled,
     brokerExitValue: row.broker_exit_value,
     createdAt: row.created_at,
@@ -333,6 +337,36 @@ function createLotLedger(directory) {
         WHERE account = ? AND lot_id = ?`).run(...values);
       return result.changes ? this.get(account, lotId) : existing;
     },
+    initializeVirtualEntryGroup(account: string, lotId: string, defaults: {
+      stop: number; target: number; step: number;
+    }) {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const anchor = this.get(account, lotId);
+        if (!anchor || !anchor.entryOrderId || anchor.remainingQuantity <= 0) {
+          throw new Error("Active entry group is unavailable for virtual protection");
+        }
+        const members = this.listBySymbol(account, anchor.symbol).filter(lot =>
+          lot.positionId === anchor.positionId && lot.entryOrderId === anchor.entryOrderId &&
+          lot.remainingQuantity > 0);
+        const initialized = members.find(lot => lot.virtualDefaultsInitialized);
+        const stop = initialized ? initialized.virtualStopLoss : defaults.stop;
+        const target = initialized ? initialized.virtualTarget : defaults.target;
+        const step = initialized ? initialized.virtualTargetTrailStep : defaults.step;
+        const update = db.prepare(`UPDATE lot_position SET virtual_stop_loss=?, virtual_target=?,
+          virtual_target_trail_step=?, virtual_trail_pending_stop=?, virtual_trail_pending_target=?,
+          virtual_defaults_initialized=1, updated_at=?
+          WHERE account=? AND lot_id=? AND virtual_defaults_initialized=0`);
+        for (const member of members) {
+          update.run(stop, target, step, initialized?.virtualTrailPendingStop ?? null,
+            initialized?.virtualTrailPendingTarget ?? null, Math.max(Date.now(), member.updatedAt + 1), account, member.lotId);
+        }
+        db.exec("COMMIT");
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+    },
     updateVirtualGroup(account: string, lotId: string, patch: {
       stop?: number | null; target?: number | null; step?: number | null;
       pendingStop?: number | null; pendingTarget?: number | null;
@@ -353,7 +387,8 @@ function createLotLedger(directory) {
         const columns = { stop: "virtual_stop_loss", target: "virtual_target", step: "virtual_target_trail_step",
           pendingStop: "virtual_trail_pending_stop", pendingTarget: "virtual_trail_pending_target" };
         const entries = Object.entries(patch);
-        const update = db.prepare(`UPDATE lot_position SET ${entries.map(([key]) => `${columns[key]}=?`).join(", ")}, updated_at=?
+        const update = db.prepare(`UPDATE lot_position SET ${entries.map(([key]) => `${columns[key]}=?`).join(", ")},
+          virtual_defaults_initialized=1, updated_at=?
           WHERE account=? AND lot_id=?`);
         for (const member of members) {
           update.run(...entries.map(([, value]) => value), Math.max(Date.now(), member.updatedAt + 1), account, member.lotId);

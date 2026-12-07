@@ -123,6 +123,61 @@ function addUnprotectedLots(f, side: "long" | "short" = "long") {
   return f.lots.listBySymbol(session.userid, symbol);
 }
 
+test("filled managed entries initialize virtual SL and trailing target for their group", async t => {
+  const f = fixture(t);
+  await f.entry();
+  const members = f.lots.listBySymbol(session.userid, symbol);
+  assert.deepEqual(members.map(lot => [lot.virtualStopLoss, lot.virtualTarget, lot.virtualTargetTrailStep]),
+    [[90, 120, 10], [90, 120, 10]]);
+  assert.equal((await f.internal("GET", "lots")).body.lots.filter(rule => rule.tsym.startsWith("@target:")).length, 1);
+  assert.equal((await f.internal("GET", "lots")).body.lots.filter(rule => rule.tsym.startsWith("@virtual:")).length, 0);
+});
+
+test("short entries initialize levels in the opposite direction", async t => {
+  const f = fixture(t);
+  await f.entry(150, settings, true, "short");
+  assert.deepEqual(f.lots.listBySymbol(session.userid, symbol).map(lot =>
+    [lot.virtualStopLoss, lot.virtualTarget, lot.virtualTargetTrailStep]), [[110, 80, 10], [110, 80, 10]]);
+});
+
+test("later lots inherit edited or deleted group levels without restoring defaults", async t => {
+  const f = fixture(t);
+  await f.entry();
+  const [first, second] = f.lots.listBySymbol(session.userid, symbol);
+  await f.request("PATCH", `/lots/${first.lotId}/virtual-stop`, { value: null });
+  await f.request("PATCH", `/lots/${first.lotId}/virtual-target`, { value: 130 });
+  f.lots.save(session.userid, { ...second, lotId: `${symbol}:1:L3` });
+  f.lots.initializeVirtualEntryGroup(session.userid, first.lotId, { stop: 90, target: 120, step: 10 });
+  assert.deepEqual(f.lots.listBySymbol(session.userid, symbol).map(lot =>
+    [lot.virtualStopLoss, lot.virtualTarget, lot.virtualTargetTrailStep]),
+  [[null, 130, 10], [null, 130, 10], [null, 130, 10]]);
+});
+
+test("partial entry fills keep group edits as additional lots fill", async t => {
+  const f = fixture(t);
+  const response = await f.request("POST", "/placeOrder", {
+    exch: "NFO", tsym: symbol, prd: "M", trantype: "B", prctyp: "LMT",
+    prc: "100", ret: "DAY", qty: "150",
+  }, { "x-steadfast-target-trail": JSON.stringify(settings) });
+  assert.equal(response.status, 200);
+  f.positions.push({ ...bookPosition, netqty: "75", daybuyqty: "75" });
+  Object.assign(f.orders[0], { status: "OPEN", fillshares: "75" });
+  f.trades.push({ ...bookPosition, norenordno: "1", flid: "F1", flqty: "75", flprc: "100",
+    fltm: "01-12-2026 09:20:00", trantype: "B" });
+  await f.cycle();
+  await f.cycle();
+  const [first] = f.lots.listBySymbol(session.userid, symbol);
+  assert.equal((await f.request("PATCH", `/lots/${first.lotId}/virtual-stop`, { value: 95 })).status, 200);
+  Object.assign(f.positions[0], { netqty: "150", daybuyqty: "150" });
+  Object.assign(f.orders[0], { status: "COMPLETE", fillshares: "150" });
+  f.trades.push({ ...bookPosition, norenordno: "1", flid: "F2", flqty: "75", flprc: "110",
+    fltm: "01-12-2026 09:21:00", trantype: "B" });
+  await f.cycle();
+  await f.cycle();
+  assert.deepEqual(f.lots.listBySymbol(session.userid, symbol).map(lot =>
+    [lot.virtualStopLoss, lot.virtualTarget, lot.virtualTargetTrailStep]), [[95, 120, 10], [95, 120, 10]]);
+});
+
 test("virtual SL is separate from the broker stop and can be removed without cancelling it", async t => {
   const f = fixture(t);
   await f.entry();
@@ -148,7 +203,7 @@ test("virtual level change revision includes suspended stops, targets and remova
   const withStop = await revision();
   assert.notEqual(withStop, initial);
   assert.equal((await f.internal("GET", "lots")).body.lots.some(rule => rule.tsym.startsWith("@virtual:")), false);
-  await f.request("PATCH", `/lots/${lot.lotId}/virtual-target`, { value: 120 });
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-target`, { value: 125 });
   const withTarget = await revision();
   assert.notEqual(withTarget, withStop);
   await f.request("PATCH", `/lots/${lot.lotId}/virtual-stop`, { value: null });
@@ -237,7 +292,7 @@ test("trailing modifies an owned broker stop and advances levels only after conf
   assert.equal(f.writes.at(-1).action, "ModifyOrder");
   assert.equal(f.writes.at(-1).trgprc, "130.00");
   assert.equal(f.lots.get(session.userid, lot.lotId).virtualTarget, 120);
-  assert.equal(f.lots.get(session.userid, lot.lotId).virtualStopLoss, null);
+  assert.equal(f.lots.get(session.userid, lot.lotId).virtualStopLoss, 90);
   assert.equal((await f.request("PATCH", `/lots/${lot.lotId}/virtual-trailing`, { value: null })).status, 409);
   await f.cycle();
   await f.internal("GET", "lots");
@@ -375,6 +430,7 @@ test("independent target coordinates the exit through its confirmed managed brok
     url.endsWith("/GetQuotes") ? { data: depthQuote() } : original(url, payload, ...rest);
   await f.entry();
   const [lot] = f.lots.list(session.userid);
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-trailing`, { value: null });
   await f.request("PATCH", `/lots/${lot.lotId}/virtual-target`, { value: 120 });
   const [rule] = (await f.internal("GET", "lots")).body.lots.filter(item => item.tsym.startsWith("@target:"));
   const result = await f.internal("POST", "lots/trigger", {
@@ -589,6 +645,8 @@ test("entry fill arms one grouped SL-LMT and server target trailing advances it"
   const rule = f.store.get(symbol);
   const virtual = await f.request("POST", "/risk/trigger", { tsym: symbol, rev: rule.rev, reason: "Stop-loss", ltp: 90 });
   assert.equal(virtual.status, 409);
+  const [lot] = f.lots.listBySymbol(session.userid, symbol);
+  await f.request("PATCH", `/lots/${lot.lotId}/virtual-trailing`, { value: null });
   const [watch] = (await f.internal("GET", "rules")).body.rules;
   assert.equal(watch.tsym, `@stop:${f.protection.stops.list(symbol)[0].id}`);
   const tick = { tsym: watch.tsym, rev: watch.rev, instrument: watch.instrument, ltp: 120, reason: "Target", quoteAt: Date.now() };
@@ -900,6 +958,9 @@ test("lot sync discovers later entry groups without changing an owned stop", asy
   await f.protection.onEntry({ symbol, orderId: "ENTRY-B", settings }, f.positions[0], f.trades, f.orders);
   assert.equal(f.writes.length, writeCount + 1);
   assert.equal(f.lots.get(session.userid, recovered.lotId).protectionEnabled, true);
+  const grouped = f.lots.listBySymbol(session.userid, symbol);
+  assert.deepEqual(grouped.find(lot => lot.entryOrderId === "ENTRY-B").virtualTarget, 120);
+  assert.equal(grouped.find(lot => lot.entryOrderId === "ENTRY-C").virtualTarget, null);
 });
 
 test("contract lots from one entry share a target-trailing SL-LMT group", async t => {
@@ -913,7 +974,7 @@ test("contract lots from one entry share a target-trailing SL-LMT group", async 
   assert.equal(f.protection.stops.get(symbol, null), null);
   assert.ok(f.protection.stops.list(symbol).every(row => row.groupId && row.state === "armed" && row.step === 10));
   assert.equal(f.store.get(symbol).mode, "target_trail");
-  assert.equal((await f.internal("GET", "rules")).body.rules.length, 1);
+  assert.equal((await f.internal("GET", "rules")).body.rules.length, 0);
 
   const ids = stops.map(o => o.norenordno);
   assert.equal((await f.request("PATCH", `/risk/broker-stop/${symbol}`, { trigger: 95 })).status, 202);
@@ -1237,7 +1298,8 @@ test("manual virtual protection and browser lot triggers are rejected", async t 
     reason: "Target", ltp: 120,
   }), /Unhandled POST/);
   const watched = (await f.internal("GET", "lots")).body.lots;
-  assert.equal(watched.length, 0, "broker-owned quantities are not sent to virtual lot monitoring");
+  assert.equal(watched.length, 1, "only the group target is monitored while the broker stop is active");
+  assert.ok(watched[0].tsym.startsWith("@target:"));
   assert.equal(f.writes.filter(w => w.action === "PlaceOrder").length, 2);
 });
 

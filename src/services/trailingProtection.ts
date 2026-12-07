@@ -29,8 +29,9 @@ export function entryTrailSettings(raw: unknown) {
       !Number.isFinite(settings.stopPoints) || settings.stopPoints <= 0 ||
       !Number.isFinite(settings.targetPoints) || settings.targetPoints <= 0 ||
       settings.targetTrailing !== true ||
-      !Number.isFinite(settings.trailPoints) || settings.trailPoints <= 0) {
-    throw conflict("Server target trailing requires positive stop, target, and trailing points");
+      !Number.isFinite(settings.trailPoints) || settings.trailPoints < 0.01 ||
+      Math.abs(settings.trailPoints * 100 - Math.round(settings.trailPoints * 100)) > 1e-6) {
+    throw conflict("Server target trailing requires positive stop and target points and a trailing step in paise");
   }
   return settings;
 }
@@ -626,6 +627,17 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
       if (brokerEnabled(entry.symbol)) {
         const orderLots = openLots(ctx).filter(l => l.entryOrderId === entry.orderId);
         for (const group of groups(orderLots)) {
+          if (!settings.resizeOnly) {
+            const stop = Math.max(0.05, rounded(group.anchor.entryAveragePrice - sign * settings.stopPoints));
+            const target = rounded(group.anchor.entryAveragePrice + sign * settings.targetPoints);
+            if (!Number.isFinite(stop) || !Number.isFinite(target) || target <= 0 ||
+                Math.round(settings.trailPoints * 100) <= 0) {
+              throw conflict("Cannot initialize virtual protection from the entry fill and configured distances");
+            }
+            lots.initializeVirtualEntryGroup(account, group.anchor.lotId, {
+              stop, target, step: settings.trailPoints,
+            });
+          }
           const prior = stops.list(entry.symbol).find(row =>
             row.groupId === group.groupId || group.members.some(lot => row.lotId === lot.lotId));
           if (!prior && group.members.some(lot => store.lotOptedOut(account, lot.lotId, ctx.lifecycle))) continue;

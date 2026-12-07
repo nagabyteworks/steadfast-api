@@ -34,6 +34,12 @@ const paise = (value: number) => Math.round(value * 100);
 const exactPaise = (value: number) => positive(value) && Number.isSafeInteger(paise(value)) &&
   Math.abs(value * 100 - paise(value)) < 0.000001;
 
+export function isDefiniteBrokerRejection(response) {
+  return response?.stat === "Not_Ok" && text(response.emsg) && !response.norenordno && !response.result &&
+    /\b(reject(?:ed|ion)?|invalid|denied|insufficient|not allowed|not found|not permitted|not enabled)\b/i.test(response.emsg) &&
+    !/\b(timed?\s*out|timeout|network|connection|internal|gateway|unavailable)\b/i.test(response.emsg);
+}
+
 function stopLimit(row: BrokerStopSpec & { tick: number }) {
   const unit = paise(row.tick);
   if (row.limit != null) {
@@ -48,7 +54,7 @@ function stopLimit(row: BrokerStopSpec & { tick: number }) {
   return tickCount * unit / 100;
 }
 
-function validate(row: BrokerStopSpec & { tick: number }) {
+export function validateBrokerStop(row: BrokerStopSpec & { tick: number }) {
   if (!["NFO", "BFO"].includes(row.exchange) || !text(row.symbol) || !["I", "M"].includes(row.product) ||
       !text(row.lifecycle) || (row.lotId !== null && !text(row.lotId)) ||
       (row.groupId != null && (!text(row.groupId) || row.lotId === null)) ||
@@ -102,6 +108,7 @@ function findOrder(row: BrokerStopRow, orders: StopOrderObservation[], child = f
   const order = matches[0];
   if (!text(order.orderId) || !text(order.status) || order.tsym !== row.symbol ||
       order.exch !== row.exchange || order.prd !== row.product || order.side !== (row.side === "long" ? "S" : "B") ||
+      order.ret != null && order.ret !== "DAY" ||
       !Number.isSafeInteger(order.quantity) || order.quantity <= 0 ||
       !Number.isSafeInteger(order.filledQuantity) || order.filledQuantity < 0 ||
       order.filledQuantity > order.quantity || (order.filledQuantity && !positive(order.averageFillPrice)) ||
@@ -207,9 +214,7 @@ export function createBrokerStops({
     }
     const id = action === "PlaceOrder" ? response?.norenordno : response?.result ?? response?.norenordno;
     const explicitRejection = (!requestError || responseStatus !== null && responseStatus >= 400 && responseStatus < 500) &&
-      response?.stat === "Not_Ok" && text(response.emsg) && !id &&
-      /\b(reject(?:ed|ion)?|invalid|denied|insufficient|not allowed|not found|not permitted|not enabled)\b/i.test(response.emsg) &&
-      !/\b(timed?\s*out|timeout|network|connection|internal|gateway|unavailable)\b/i.test(response.emsg);
+      isDefiniteBrokerRejection(response);
     diagnostic("broker_stop_response", {
       stopId: row.id, action, child, durationMs: Date.now() - started,
       hasOrderId: text(id), explicitRejection,
@@ -263,7 +268,7 @@ export function createBrokerStops({
       orderId: null, state: "placing", message: null, remarks: tag(), pending: { kind: "place", since: Date.now() },
       partial: null, terminal: null, account: "", filledQuantity: 0, activated: false,
     };
-    validate(row);
+    validateBrokerStop(row);
     const session = sessionFor();
     row.account = session.userid;
     store.insert(row);
@@ -274,13 +279,32 @@ export function createBrokerStops({
     return send(row, "PlaceOrder", orderFields(row, true, row.quantity, stopLimit(row), row.trigger), session);
   }
 
+  function attach(spec: BrokerStopSpec, order: StopOrderObservation, snapshotStartedAt: number) {
+    const session = sessionFor();
+    const row: BrokerStopRow = {
+      ...spec, id: randomUUID(), version: 1, account: session.userid, orderId: order.orderId,
+      state: "armed", message: null, remarks: order.remarks || tag(), pending: null,
+      partial: null, terminal: null, filledQuantity: 0, activated: false,
+    };
+    validateBrokerStop(row);
+    if (Date.now() - snapshotStartedAt > FRESH_MS || snapshotStartedAt > Date.now() ||
+        statusOf(order) !== "TRIGGER_PENDING" || order.filledQuantity !== 0 || order.ret !== "DAY" ||
+        !findOrder(row, [order]) || !matchesTerms(order, row, "SL-LMT", stopLimit(row)) ||
+        store.list().some(item => item.orderId === order.orderId || item.partial?.orderId === order.orderId)) {
+      throw stopError(409, "Only a fresh, identified, unfilled group SL-LMT can be linked");
+    }
+    store.insert(row);
+    diagnostic("broker_stop_linked", { stopId: row.id, symbol: row.symbol, groupId: row.groupId });
+    return touch(row, snapshotStartedAt);
+  }
+
   async function emergencyExit(spec: BrokerStopSpec, price: number) {
     const row: BrokerStopRow = {
       ...spec, id: randomUUID(), version: 1, orderId: null, state: "exiting", message: "Emergency limit exit awaiting broker confirmation",
       remarks: tag(), pending: { kind: "exit", since: Date.now(), price }, partial: null, terminal: null,
       account: "", filledQuantity: 0, activated: false, kind: "emergency_exit",
     };
-    validate(row);
+    validateBrokerStop(row);
     if (!exactPaise(price) || paise(price) % paise(row.tick) !== 0) throw stopError(400, "Invalid emergency exit limit");
     const session = sessionFor();
     row.account = session.userid;
@@ -302,7 +326,7 @@ export function createBrokerStops({
       edit.limit = row.side === "long" && paise(edit.trigger) <= 100 ? row.limit ?? row.tick : null;
     }
     const wanted = { ...row, ...edit };
-    validate(wanted);
+    validateBrokerStop(wanted);
     if (row.trigger === wanted.trigger && row.quantity === wanted.quantity && stopLimit(row) === stopLimit(wanted)) {
       return touch(patch(row, edit), fresh.get(row.id).at);
     }
@@ -577,18 +601,18 @@ export function createBrokerStops({
     }
   }
 
-  async function observe(orders: StopOrderObservation[], handler: TerminalHandler = onTerminal, snapshotStartedAt = Date.now()) {
+  async function observe(orders: StopOrderObservation[], handler: TerminalHandler = onTerminal, snapshotStartedAt = Date.now(), symbol?: string) {
     if (!Array.isArray(orders)) throw stopError(400, "A full reconciled order snapshot is required");
     if (!Number.isSafeInteger(snapshotStartedAt) || snapshotStartedAt > Date.now()) throw stopError(400, "Invalid broker snapshot time");
     // Process other scopes even if one callback or broker operation fails.
     const failures: unknown[] = [];
-    for (const row of store.list()) {
+    for (const row of store.list(symbol)) {
       try { await reconcile(row, orders, handler, snapshotStartedAt); } catch (error) { failures.push(error); }
     }
     if (failures.length) throw failures[0];
     return store.list();
   }
 
-  return { list: store.list, get: store.get, rejected: store.rejected, arm, emergencyExit, edit, advance, exit, disable, observe,
+  return { list: store.list, get: store.get, rejected: store.rejected, arm, attach, emergencyExit, edit, advance, exit, disable, observe,
     resize: (row: BrokerStopRow, quantity: number) => edit(row, { quantity }) };
 }

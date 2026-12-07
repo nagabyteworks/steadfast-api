@@ -382,7 +382,7 @@ function createLotLedger(directory) {
           throw Object.assign(new Error("Lot exit is in progress"), { status: 409 });
         }
         if (!allowPending && members.some(lot => lot.virtualTrailPendingStop != null)) {
-          throw Object.assign(new Error("Target trailing is awaiting broker stop reconciliation"), { status: 409 });
+          throw Object.assign(new Error("SL synchronization or target trailing is awaiting broker stop reconciliation"), { status: 409 });
         }
         const columns = { stop: "virtual_stop_loss", target: "virtual_target", step: "virtual_target_trail_step",
           pendingStop: "virtual_trail_pending_stop", pendingTarget: "virtual_trail_pending_target" };

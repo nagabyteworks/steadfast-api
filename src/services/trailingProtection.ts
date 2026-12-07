@@ -1,8 +1,8 @@
 import axios from "axios";
 import { reconstructOpeningFill } from "../domain/positionLifecycle.js";
 import { isLotExitPending, planLotSync } from "../domain/lotSync.js";
-import { aggregateFills, asBook, getOrderState, orderFillMismatch } from "./reconciliationService.js";
-import { createBrokerStops, type StopOrderObservation } from "./brokerStops.js";
+import { aggregateFills, asBook, getOrderState, orderFillMismatch, stopOrderObservations } from "./reconciliationService.js";
+import { createBrokerStops, validateBrokerStop, type StopOrderObservation } from "./brokerStops.js";
 import { ENTRY_QUOTE_REQUIRED, validateRule } from "../stores/riskStore.js";
 import { diagnostic } from "./diagnostics.js";
 
@@ -24,6 +24,7 @@ type ManagedLot = {
   target: number | null;
   side: "long" | "short";
   protectionEnabled: boolean;
+  virtualTrailPendingStop?: number | null;
 };
 type LotGroup = { anchor: ManagedLot; members: ManagedLot[]; groupId: string };
 export function entryTrailSettings(raw: unknown) {
@@ -75,14 +76,14 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
     locks.add(symbol);
     try { return await operation(); } finally { locks.delete(symbol); }
   };
-  const load = async (symbol: string) => {
+  const load = async (symbol: string, linkedOrderId?: string) => {
     const book = async (name: string, fields) => asBook(await brokerRead(name, fields), name);
     const positions = (await book("PositionBook", { actid: account })).filter(p => p.tsym === symbol && Number(p.netqty) !== 0);
     if (positions.length !== 1) throw conflict("No unique open Flattrade position; reconcile before trading");
     const position = positions[0];
     const trades = await book("TradeBook", { actid: account });
     const orders = await book("OrderBook", { prd: position.prd });
-    return contractInfo(context(position, trades, orders));
+    return contractInfo(context(position, trades, orders, linkedOrderId));
   };
   async function contractInfo(ctx) {
     if (!Number.isSafeInteger(Number(ctx.position.ls)) || Number(ctx.position.ls) <= 0 ||
@@ -97,7 +98,7 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
     }
     return ctx;
   }
-  function context(position, trades, orders) {
+  function context(position, trades, orders, linkedOrderId?: string) {
     const opening = reconstructOpeningFill(position, trades, tradingDay());
     if (opening.status !== "open" || !["NFO", "BFO"].includes(position.exch) || !["M", "I"].includes(position.prd)) {
       throw conflict("Broker stops require a verified open derivatives position");
@@ -107,6 +108,7 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
     const exitSide = opening.side === "long" ? "S" : "B";
     if (orders.some(o => o.tsym === symbol && o.exch === position.exch && o.prd === position.prd &&
         o.trantype === exitSide && getOrderState(o) !== "final" &&
+        o.norenordno !== linkedOrderId &&
         !active.some(s => s.orderId === o.norenordno || s.partial?.orderId === o.norenordno) &&
         !(lotWise(symbol) && lots.listBySymbol(account, symbol).some(l => l.brokerOrderId === o.norenordno)))) {
       throw conflict("A conflicting exit order is active; reconcile before changing protection");
@@ -429,7 +431,7 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
         row.step !== null && row.target !== null &&
         (rule ? rule.status === "armed" : row.lotId != null);
     },
-    async observe(orders: StopOrderObservation[], snapshotStartedAt: number, positions, trades) {
+    async observe(orders: StopOrderObservation[], snapshotStartedAt: number, positions, trades, symbol?: string) {
       const membersForStop = (row) => row.groupId
         ? lots.listBySymbol(account, row.symbol).filter(lot => groupIdFor(lot) === row.groupId)
         : row.lotId ? [lots.get(account, row.lotId)].filter(Boolean) : null;
@@ -439,7 +441,7 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
             order.orderId, order.filledQuantity, order.averageFillPrice);
         }
       };
-      for (const row of stops.list()) {
+      for (const row of stops.list(symbol)) {
         if (row.account !== account) continue;
         const owned = orders.filter(o => o.tsym === row.symbol && o.exch === row.exchange &&
           o.prd === row.product && o.side === (row.side === "long" ? "S" : "B"));
@@ -517,8 +519,8 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
           for (const entry of store.trailingEntries(account).filter(e => e.symbol === row.symbol)) store.forgetEntry(account, entry.orderId);
         }
         // A lot cancellation releases only its own scope; siblings retain their broker orders.
-      }, snapshotStartedAt);
-      for (const row of stops.list().filter(row => row.state === "armed" || row.state === "working")) {
+      }, snapshotStartedAt, symbol);
+      for (const row of stops.list(symbol).filter(row => row.state === "armed" || row.state === "working")) {
         const matching = positions.filter(p => p.tsym === row.symbol && p.exch === row.exchange && p.prd === row.product);
         if (matching.length === 1 && Number(matching[0].netqty) === 0 && !locks.has(row.symbol)) {
           // A separate broker-side close can leave a resting stop capable of opening a reverse position.
@@ -574,8 +576,15 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
       if (!verified || !ctx.trades.some(t => t.norenordno === verified.entryOrderId)) throw conflict("Lot opening fill not found");
       const group = groups(verifiedLots).find(item => item.groupId === groupIdFor(verified));
       if (!group) throw conflict("Lot group is not available");
+      if (group.members.some(member => member.virtualTrailPendingStop != null)) {
+        throw conflict("Virtual SL or target trailing is awaiting broker reconciliation");
+      }
       const row = stops.list(lot.symbol).find(item =>
         item.groupId === group.groupId || group.members.some(member => item.lotId === member.lotId));
+      if (row && row.target === null && row.step === null && Object.keys(patch).every(key => key === "stopLoss")) {
+        await stops.edit(row, { trigger: patch.stopLoss });
+        return;
+      }
       const rule = store.get(lot.symbol);
       const trigger = patch.stopLoss ?? row?.trigger ?? group.anchor.stopLoss ?? rule?.slPrice;
       const target = Object.hasOwn(patch, "target")
@@ -588,6 +597,105 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
         throw conflict("A positive SL, virtual target, and target-trailing step are required");
       }
       await configureGroup(ctx, group, trigger, target, step);
+    },
+    async validateManualGroupStop(lot, quantity: number, trigger: number, limit: number) {
+      const startedAt = Date.now();
+      const ctx = await load(lot.symbol);
+      if (Date.now() - startedAt > 15000) throw conflict("Broker snapshot is stale; manual stop was not sent");
+      const verified = openLots(ctx).find(member => member.lotId === lot.lotId);
+      if (!verified || verified.side !== ctx.opening.side ||
+          groupMembers(verified).reduce((sum, member) => sum + member.remainingQuantity, 0) !== quantity ||
+          stops.list(lot.symbol).some(row => row.groupId === groupIdFor(verified) ||
+            groupMembers(verified).some(member => member.lotId === row.lotId))) {
+        throw conflict("Manual stop no longer uniquely covers an unprotected entry group");
+      }
+      validateBrokerStop({ ...spec(ctx, verified, trigger, null, null, groupIdFor(verified), quantity), limit });
+    },
+    isVirtualUpdatePending(lotId: string | null) {
+      const lot = lotId && lots.get(account, lotId);
+      return !!lot && groupMembers(lot).some(member => member.virtualTrailPendingStop != null);
+    },
+    async attachLotStop(lot, orderId: string, snapshot?: { position; trades; orders; startedAt: number }) {
+      const existing = stops.list(lot.symbol).find(row =>
+        row.groupId === groupIdFor(lot) || groupMembers(lot).some(member => member.lotId === row.lotId));
+      if (existing) {
+        if (existing.orderId === orderId && existing.groupId === groupIdFor(lot)) return existing;
+        throw conflict("This group already has broker protection; edit its existing order instead");
+      }
+      if (store.manualStopIntents(account).some(intent => {
+        if (intent.order_id !== orderId || !intent.lot_id) return false;
+        const linked = lots.get(account, String(intent.lot_id));
+        return !linked || linked.positionId !== lot.positionId || groupIdFor(linked) !== groupIdFor(lot);
+      })) throw conflict("Selected stop is already associated with a different entry group");
+      const startedAt = snapshot?.startedAt ?? Date.now();
+      const ctx = snapshot
+        ? await contractInfo(context(snapshot.position, snapshot.trades, snapshot.orders, orderId))
+        : await load(lot.symbol, orderId);
+      const fills = aggregateFills(ctx.trades);
+      if (new Set(ctx.orders.map(order => order.norenordno)).size !== ctx.orders.length ||
+          orderFillMismatch(ctx.orders, fills)) throw conflict("Broker order and trade snapshots disagree");
+      const verified = openLots(ctx).find(member => member.lotId === lot.lotId);
+      if (!verified || verified.side !== ctx.opening.side) throw conflict("Entry group no longer matches the position");
+      const members = groupMembers(verified);
+      const order = ctx.orders.find(item => item.norenordno === orderId);
+      if (!order || String(order.token) !== String(ctx.position.token)) {
+        throw conflict("Selected stop does not match the group's instrument");
+      }
+      const row = stops.attach({
+        ...spec(ctx, verified, Number(order.trgprc), null, null, groupIdFor(verified),
+          members.reduce((sum, member) => sum + member.remainingQuantity, 0)),
+        limit: Number(order.prc),
+      }, {
+        orderId, tsym: order.tsym, exch: order.exch, prd: order.prd, side: order.trantype,
+        status: order.status, quantity: Number(order.qty), filledQuantity: Number(order.fillshares || 0),
+        averageFillPrice: null, remarks: order.remarks, priceType: order.prctyp,
+        triggerPrice: order.trgprc, price: order.prc, ret: order.ret,
+      }, startedAt);
+      for (const member of members) lots.updateProtection(account, member.lotId, {
+        stopLoss: row.trigger, protectionEnabled: true, monitor: "server",
+      });
+      store.clearManualStopOrder(account, orderId);
+      return row;
+    },
+    async syncVirtualStop(lot, value: number, orderId?: string) {
+      if (orderId) await this.attachLotStop(lot, orderId);
+      if (stops.get(lot.symbol, null)) throw conflict("A shared broker stop cannot be edited for a single group");
+      const members = groupMembers(lot);
+      const ids = new Set(members.map(member => member.lotId));
+      let rows = stops.list(lot.symbol).filter(row => row.groupId === groupIdFor(lot) || ids.has(row.lotId));
+      if (!rows.length) {
+        if (store.hasManualStops(account, lot.symbol)) {
+          throw conflict("Link the group's manual SL-LMT before synchronizing its virtual SL");
+        }
+        return lots.setVirtualLevelGroup(account, lot.lotId, "stop", value);
+      }
+      const startedAt = Date.now();
+      const ctx = await load(lot.symbol);
+      if (Date.now() - startedAt > 15000) throw conflict("Broker snapshot is stale; SL update was not sent");
+      const fills = aggregateFills(ctx.trades);
+      if (new Set(ctx.orders.map(order => order.norenordno)).size !== ctx.orders.length ||
+          orderFillMismatch(ctx.orders, fills)) throw conflict("Broker order and trade snapshots disagree");
+      await this.observe(stopOrderObservations(ctx.orders, fills), startedAt, [ctx.position], ctx.trades, lot.symbol);
+      const verified = openLots(ctx);
+      rows = rows.map(row => stops.get(row.symbol, row.lotId));
+      if (rows.some(row => !row || row.state !== "armed" || row.pending || row.partial || row.side !== lot.side) ||
+          rows.reduce((sum, row) => sum + row.quantity - row.filledQuantity, 0) !==
+            verified.filter(member => ids.has(member.lotId)).reduce((sum, member) => sum + member.remainingQuantity, 0)) {
+        throw conflict("Broker stop is unconfirmed or does not cover the group");
+      }
+      if (rows.every(row => row.trigger === value)) return lots.setVirtualLevelGroup(account, lot.lotId, "stop", value);
+      // A null pending target distinguishes a manual SL edit from target trailing.
+      lots.updateVirtualGroup(account, lot.lotId, { pendingStop: value, pendingTarget: null });
+      try {
+        for (const row of rows) await stops.edit(row, { trigger: value });
+      } catch (error) {
+        if (rows.every(row => {
+          const current = stops.get(row.symbol, row.lotId);
+          return current?.state === "armed" && !current.pending;
+        })) lots.updateVirtualGroup(account, lot.lotId, { pendingStop: null, pendingTarget: null }, true);
+        throw error;
+      }
+      return members.map(member => lots.get(account, member.lotId));
     },
     async disableSymbol(symbol: string) {
       for (const row of stops.list(symbol)) await stops.disable(row);
@@ -697,11 +805,25 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
           if (!prior && group.members.some(lot => store.lotOptedOut(account, lot.lotId, ctx.lifecycle))) continue;
           const terms: { trigger: number; limit?: number } = prior ? { trigger: prior.trigger } : settings.resizeOnly
             ? { trigger: rule.slPrice } : await defaultTrigger(group.anchor.entryAveragePrice);
-          await configureGroup(ctx, group,
-            terms.trigger,
-            prior?.target ?? (settings.resizeOnly ? rule.targetPrice :
-              rounded(group.anchor.entryAveragePrice + sign * settings.targetPoints)),
-            prior?.step ?? settings.trailPoints ?? rule.trailPoints, true, terms.limit);
+          const current = lots.get(account, group.anchor.lotId);
+          const synchronizeDefault = !prior && !settings.resizeOnly && current.virtualTrailPendingStop == null &&
+            current.virtualStopLoss === Math.max(0.05, rounded(group.anchor.entryAveragePrice - sign * settings.stopPoints)) &&
+            current.virtualStopLoss !== terms.trigger;
+          if (synchronizeDefault) lots.updateVirtualGroup(account, group.anchor.lotId, {
+            pendingStop: terms.trigger, pendingTarget: null,
+          });
+          try {
+            await configureGroup(ctx, group,
+              terms.trigger,
+              prior?.target ?? (settings.resizeOnly ? rule.targetPrice :
+                rounded(group.anchor.entryAveragePrice + sign * settings.targetPoints)),
+              prior?.step ?? settings.trailPoints ?? rule.trailPoints, true, terms.limit);
+          } catch (error) {
+            if (synchronizeDefault && !stops.list(entry.symbol).some(row => row.groupId === group.groupId)) {
+              lots.updateVirtualGroup(account, group.anchor.lotId, { pendingStop: null, pendingTarget: null }, true);
+            }
+            throw error;
+          }
         }
       }
       if (getOrderState(matchingOrder) === "final") finish();

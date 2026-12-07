@@ -164,6 +164,13 @@ function summarizeOrders(orders, fills) {
   });
 }
 
+export function stopOrderObservations(orders, fills) {
+  return summarizeOrders(orders, fills).map((summary, index) => ({
+    ...summary, remarks: orders[index].remarks, priceType: orders[index].prctyp,
+    triggerPrice: orders[index].trgprc, price: orders[index].prc, ret: orders[index].ret,
+  }));
+}
+
 function currentAverageEntry(position, trades, opening) {
   const carry = parseInteger(position.cfbuyqty, "carry buy quantity") -
     parseInteger(position.cfsellqty, "carry sell quantity");
@@ -277,6 +284,7 @@ function createReconciliationService({
     const fills = aggregateFills(trades);
     const orderMismatch = checkOrderBooks(orders, fills);
     if (!orderMismatch) {
+      store.observeOrderEdits(account || "", orders, snapshotStartedAt);
       for (const intent of store.manualStopIntents(account || "")) {
         if (!intent.order_id || Number(intent.updated_at) > snapshotStartedAt) continue;
         const order = orders.find(item => item.norenordno === intent.order_id &&
@@ -296,8 +304,20 @@ function createReconciliationService({
         if (row.partial?.orderId) ownedIds.add(row.partial.orderId);
       }
       if (!orderMismatch) {
-        await protection.observe(summaries.map((s, i) => ({ ...s, remarks: orders[i].remarks,
-          priceType: orders[i].prctyp, triggerPrice: orders[i].trgprc, price: orders[i].prc })), snapshotStartedAt, positions, trades);
+        await protection.observe(stopOrderObservations(orders, fills), snapshotStartedAt, positions, trades);
+        for (const intent of store.manualStopIntents(account || "")) {
+          if (!intent.lot_id || !intent.order_id || Number(intent.updated_at) > snapshotStartedAt) continue;
+          const lot = lotLedger?.get(account, String(intent.lot_id));
+          const position = positions.find(item => item.tsym === intent.symbol && item.exch === intent.exchange &&
+            item.prd === intent.product && Number(item.netqty) !== 0);
+          if (!lot || !position || protection.isBusy(lot.symbol)) continue;
+          try {
+            await protection.exclusive(lot.symbol, () => protection.attachLotStop(lot, String(intent.order_id),
+              { position, trades, orders, startedAt: snapshotStartedAt }));
+          } catch (error) {
+            protectionErrors.set(lot.symbol, error.status ? error.message : "Unable to link the group's manual broker stop");
+          }
+        }
         for (const entry of store.trailingEntries(account)) {
           trackedEntries.add(entry.orderId);
           if (protection.isBusy(entry.symbol)) continue;

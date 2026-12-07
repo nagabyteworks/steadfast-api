@@ -33,6 +33,7 @@ export interface StopOrderObservation {
   priceType?: string;
   triggerPrice?: number | string | null;
   price?: number | string | null;
+  ret?: string;
 }
 
 export interface StopTerminal extends StopOrderObservation {

@@ -19,6 +19,7 @@ import { isFreshQuote } from "../domain/quoteFreshness.js";
 import { entryTrailSettings, type TrailingProtection } from "../services/trailingProtection.js";
 import { asBook, getOrderState } from "../services/reconciliationService.js";
 import { diagnostic } from "../services/diagnostics.js";
+import { createPendingOrderEditor } from "../services/pendingOrderEdits.js";
 import { apiDirectory } from "../runtimePaths.js";
 import type { StoredCredentials, SymbolStrike } from "../types/domain.js";
 
@@ -114,6 +115,24 @@ const createFlattradeRouter = (
     }
     next();
   };
+
+  router.patch("/orders/:orderId", requireTradingEnabled, requireServerManagedTrading, async (req, res) => {
+    if (!riskStore || !protection) return res.status(503).json({ message: "Server order protection is unavailable" });
+    try {
+      const edit = createPendingOrderEditor({ store: riskStore, protection, getSession: getStoredSession,
+        account: process.env.FLATTRADE_CLIENT_ID || getStoredSession()?.userid || "" });
+      const result = await edit(req.params.orderId, req.body);
+      notifyRiskChanged();
+      return res.set("Cache-Control", "no-store").json(result);
+    } catch (error) {
+      return res.status(error.status || 502).json({
+        message: error.status ? error.message : "Unable to verify the pending order; modification was not sent",
+        uncertain: error.code === "BROKER_UNCERTAIN" || error.uncertain === true,
+      });
+    } finally {
+      if (reconciliationService) void reconciliationService.requestNow("pending_order_edit");
+    }
+  });
 
   if (riskStore && serverManagedAccount) {
     router.use("/risk", createRiskRouter({
@@ -247,6 +266,21 @@ const createFlattradeRouter = (
       ? (process.env.FLATTRADE_CLIENT_ID || getStoredSession()?.userid || "")
       : "";
 
+    router.patch("/lots/:lotId/broker-stop", requireTradingEnabled, requireServerManagedTrading, async (req, res) => {
+      const lot = lotLedger.get(lotAccount(), req.params.lotId);
+      const orderId = req.body?.orderId;
+      if (!lot || lot.remainingQuantity <= 0) return res.status(404).json({ message: "Active lot not found" });
+      if (typeof orderId !== "string" || !orderId.trim()) return res.status(400).json({ message: "A broker order ID is required" });
+      if (!protection) return res.status(503).json({ message: "Server protection is unavailable" });
+      try {
+        const stop = await protection.exclusive(lot.symbol, () => protection.attachLotStop(lot, orderId));
+        notifyRiskChanged();
+        return res.set("Cache-Control", "no-store").json({ stop });
+      } catch (error) {
+        return res.status(error.status || 502).json({ message: error.status ? error.message : "Unable to link the group's broker stop" });
+      }
+    });
+
     router.patch("/lots/:lotId/protection", requireTradingEnabled, async (req, res) => {
       try {
         const account = lotAccount();
@@ -313,6 +347,12 @@ const createFlattradeRouter = (
       }
       try {
         const members = await protection.exclusive(lot.symbol, async () => {
+          if (req.body?.orderId != null && (typeof req.body.orderId !== "string" || !req.body.orderId.trim())) {
+            throw Object.assign(new Error("Invalid broker order ID"), { status: 400 });
+          }
+          if (level === "stop" && value !== null) {
+            return protection.syncVirtualStop(lot, value, req.body?.orderId);
+          }
           if (level === "trailing") {
             const current = lotLedger.get(account, lot.lotId);
             if (!current || current.remainingQuantity <= 0) throw Object.assign(new Error("Active lot not found"), { status: 404 });
@@ -320,6 +360,7 @@ const createFlattradeRouter = (
             if (value !== null && protection.stops.get(lot.symbol, null)) {
               throw Object.assign(new Error("A shared managed stop cannot be trailed for a single group"), { status: 409 });
             }
+            if (value !== null && req.body?.orderId) await protection.attachLotStop(current, req.body.orderId);
             return lotLedger.updateVirtualGroup(account, lot.lotId,
               value === null ? { step: null } : { step: value, target: current.virtualTarget ?? target });
           }
@@ -329,9 +370,14 @@ const createFlattradeRouter = (
           return lotLedger.setVirtualLevelGroup(account, lot.lotId, level, value);
         });
         notifyRiskChanged();
-        return res.set("Cache-Control", "no-store").json({ lots: members });
+        return res.set("Cache-Control", "no-store").json({
+          lots: members, brokerSynchronized: level === "stop" && value !== null && !!protection.stopForLot(lot),
+        });
       } catch (error) {
-        return res.status(error.status || 500).json({ message: error.status ? error.message : "Unable to update virtual level" });
+        notifyRiskChanged();
+        return res.status(error.status || 502).json({ message: error.status ? error.message : "Unable to update virtual level; check broker status" });
+      } finally {
+        if (reconciliationService) void reconciliationService.requestNow("virtual_level_changed");
       }
     });
 
@@ -560,20 +606,22 @@ const createFlattradeRouter = (
         const stops = protection.stops.list(lot.symbol).filter(row =>
           row.groupId === (lot.entryOrderId || `legacy:${lot.lotId}`) || row.lotId && ids.has(row.lotId));
         const sign = lot.side === "long" ? 1 : -1;
+        const manualSync = lot.virtualTrailPendingTarget == null;
         if (members.length && members.every(member => member.status === "OPEN" && !member.executionIntentId) &&
           stops.length && stops.reduce((sum, row) => sum + row.quantity - row.filledQuantity, 0) ===
             members.reduce((sum, member) => sum + member.remainingQuantity, 0) &&
           stops.every(row => row.state === "armed" && !row.pending &&
-            sign * (row.trigger - lot.virtualTrailPendingStop) >= 0)) {
+            (manualSync ? row.trigger === lot.virtualTrailPendingStop : sign * (row.trigger - lot.virtualTrailPendingStop) >= 0))) {
           lotLedger.updateVirtualGroup(account, lot.lotId, {
-            stop: lot.virtualTrailPendingStop, target: lot.virtualTrailPendingTarget,
+            stop: lot.virtualTrailPendingStop, ...(!manualSync && { target: lot.virtualTrailPendingTarget }),
             pendingStop: null, pendingTarget: null,
           }, true);
           notifyRiskChanged();
-        } else if (stops.length && stops.every(row => row.state === "armed" && !row.pending &&
-          sign * (row.trigger - lot.virtualTrailPendingStop) < 0)) {
+        } else if (stops.length && stops.every(row => row.state === "armed" && !row.pending) &&
+          (manualSync ? stops.some(row => row.trigger !== lot.virtualTrailPendingStop) :
+            stops.every(row => sign * (row.trigger - lot.virtualTrailPendingStop) < 0))) {
           lotLedger.updateVirtualGroup(account, lot.lotId, { pendingStop: null, pendingTarget: null }, true);
-          console.warn("Target trailing broker stop was not advanced; waiting for a new qualifying quote", { symbol: lot.symbol });
+          console.warn("SL synchronization or target trailing was not confirmed", { symbol: lot.symbol });
           notifyRiskChanged();
         }
       }
@@ -629,6 +677,9 @@ const createFlattradeRouter = (
                   targetRevision(lot) !== rev ||
                   (lot.side === "long" ? ltp < lot.virtualTarget : ltp > lot.virtualTarget)) return null;
               if (lot.virtualTargetTrailStep != null) {
+                if (lot.virtualTrailPendingStop != null) {
+                  throw Object.assign(new Error("SL synchronization or target trailing is awaiting broker reconciliation"), { status: 409 });
+                }
                 const sign = lot.side === "long" ? 1 : -1;
                 const step = Math.round(lot.virtualTargetTrailStep * 100);
                 const current = Math.round(lot.virtualTarget * 100);
@@ -1409,10 +1460,34 @@ const createFlattradeRouter = (
           return res.status(400).json({ message: "Invalid SL-LMT trigger or limit price" });
         }
         const submitted: Array<{ orderId: string; quantity: number; operation: string }> = [];
+        const associatedLotId = req.headers["x-steadfast-lot-id"];
+        if (associatedLotId != null) {
+          const lot = typeof associatedLotId === "string" && lotLedger?.get(currentSession.userid, associatedLotId);
+          const members = lot && lotLedger.listBySymbol(currentSession.userid, lot.symbol).filter(member =>
+            member.positionId === lot.positionId && member.remainingQuantity > 0 &&
+            (lot.entryOrderId ? member.entryOrderId === lot.entryOrderId : member.lotId === lot.lotId));
+          if (!lot || lot.symbol !== jData.tsym || lot.exchange !== jData.exch || lot.productType !== jData.prd ||
+              jData.trantype !== (lot.side === "long" ? "S" : "B") ||
+              members.reduce((sum, member) => sum + member.remainingQuantity, 0) !== quantity ||
+              protection?.stopForLot(lot) || quantity > Number(jData.lotSize) * MAX_ORDER_LOTS ||
+              riskStore?.manualStopIntents(currentSession.userid).some(intent => {
+                const linked = intent.lot_id && lotLedger.get(currentSession.userid, String(intent.lot_id));
+                return linked?.positionId === lot.positionId &&
+                  (lot.entryOrderId ? linked.entryOrderId === lot.entryOrderId : linked.lotId === lot.lotId);
+              })) {
+            return res.status(409).json({ message: "Manual stop must uniquely cover this unprotected entry group; edit existing protection instead" });
+          }
+        }
         let requestInFlight = false;
         let brokerRejection: string | null = null;
         const submitManualStop = async () => {
         try {
+          if (typeof associatedLotId === "string") {
+            if (!protection) return res.status(503).json({ message: "Server group protection is unavailable" });
+            const current = lotLedger.get(currentSession.userid, associatedLotId);
+            if (!current || current.remainingQuantity <= 0) return res.status(409).json({ message: "Entry group is no longer open" });
+            await protection.validateManualGroupStop(current, quantity, trigger, limit);
+          }
           if (protection && lotLedger.listBySymbol(currentSession.userid, jData.tsym).some(lot =>
             lot.executionIntentId && ["EXIT_PENDING", "EXIT_PARTIALLY_FILLED"].includes(lot.status))) {
             return res.status(409).json({ message: "An exit is in progress; confirm it before placing an SL-LMT" });
@@ -1448,7 +1523,8 @@ const createFlattradeRouter = (
               prc: limit.toFixed(2), trgprc: trigger.toFixed(2),
             };
             const intent = randomUUID();
-            if (protection) riskStore.beginManualStop(intent, currentSession.userid, jData.tsym, jData.exch, jData.prd);
+            if (protection) riskStore.beginManualStop(intent, currentSession.userid, jData.tsym, jData.exch, jData.prd,
+              typeof associatedLotId === "string" ? associatedLotId : null);
             requestInFlight = true;
             const result = await request(fields);
             if (result?.stat !== "Ok" || typeof result.norenordno !== "string" || !result.norenordno.trim()) {

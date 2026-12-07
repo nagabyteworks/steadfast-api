@@ -95,6 +95,12 @@ function createRiskStore(directory) {
   db.exec(`CREATE TABLE IF NOT EXISTS manual_stop_intent (
     id TEXT PRIMARY KEY, account TEXT NOT NULL, symbol TEXT NOT NULL, exchange TEXT NOT NULL,
     product TEXT NOT NULL, order_id TEXT, updated_at INTEGER NOT NULL)`);
+  if (!db.prepare("PRAGMA table_info(manual_stop_intent)").all().some(column => column.name === "lot_id")) {
+    db.exec("ALTER TABLE manual_stop_intent ADD COLUMN lot_id TEXT");
+  }
+  db.exec(`CREATE TABLE IF NOT EXISTS pending_order_edit (
+    account TEXT NOT NULL, order_id TEXT NOT NULL, wanted TEXT NOT NULL, started_at INTEGER NOT NULL,
+    PRIMARY KEY(account,order_id))`);
   db.exec(`CREATE TABLE IF NOT EXISTS broker_order_state (
     account TEXT NOT NULL, order_id TEXT NOT NULL, tsym TEXT NOT NULL, exch TEXT NOT NULL, prd TEXT NOT NULL,
     side TEXT, quantity INTEGER, filled_quantity INTEGER NOT NULL, remaining_quantity INTEGER,
@@ -192,9 +198,9 @@ function createRiskStore(directory) {
 
   return {
     db,
-    beginManualStop(id: string, account: string, symbol: string, exchange: string, product: string) {
-      db.prepare("INSERT INTO manual_stop_intent VALUES (?,?,?,?,?,NULL,?)")
-        .run(id, account, symbol, exchange, product, Date.now());
+    beginManualStop(id: string, account: string, symbol: string, exchange: string, product: string, lotId: string | null = null) {
+      db.prepare(`INSERT INTO manual_stop_intent(id,account,symbol,exchange,product,order_id,updated_at,lot_id)
+        VALUES (?,?,?,?,?,NULL,?,?)`).run(id, account, symbol, exchange, product, Date.now(), lotId);
     },
     acknowledgeManualStop(id: string, orderId: string) {
       db.prepare("UPDATE manual_stop_intent SET order_id=?, updated_at=? WHERE id=?")
@@ -202,6 +208,40 @@ function createRiskStore(directory) {
     },
     clearManualStop(id: string) {
       db.prepare("DELETE FROM manual_stop_intent WHERE id=?").run(id);
+    },
+    clearManualStopOrder(account: string, orderId: string) {
+      db.prepare("DELETE FROM manual_stop_intent WHERE account=? AND order_id=?").run(account, orderId);
+    },
+    beginOrderEdit(account: string, orderId: string, wanted: {
+      tsym: string; exch: string; prd: string; trantype: string; prctyp: string;
+      token: string; ret: string; qty: number; prc: number; trgprc?: number;
+    }) {
+      const result = db.prepare("INSERT OR IGNORE INTO pending_order_edit VALUES (?,?,?,?)")
+        .run(account, orderId, JSON.stringify(wanted), Date.now());
+      if (!result.changes) throw Object.assign(new Error("Order modification is unconfirmed; refresh before retrying"), { status: 409 });
+    },
+    hasOrderEdit(account: string, orderId: string) {
+      return !!db.prepare("SELECT 1 FROM pending_order_edit WHERE account=? AND order_id=?").get(account, orderId);
+    },
+    clearOrderEdit(account: string, orderId: string) {
+      db.prepare("DELETE FROM pending_order_edit WHERE account=? AND order_id=?").run(account, orderId);
+    },
+    observeOrderEdits(account: string, orders, snapshotStartedAt: number) {
+      for (const intent of db.prepare("SELECT order_id,wanted,started_at FROM pending_order_edit WHERE account=?").all(account)) {
+        if (Number(intent.started_at) > snapshotStartedAt) continue;
+        const wanted = JSON.parse(String(intent.wanted));
+        const matching = orders.filter(order => order.norenordno === intent.order_id);
+        if (matching.length !== 1) continue;
+        const order = matching[0];
+        if (!["tsym", "exch", "prd", "trantype", "prctyp", "ret"].every(key => order[key] === wanted[key]) ||
+            String(order.token) !== wanted.token) continue;
+        const status = String(order.status).toUpperCase().replace(/ /g, "_");
+        const terminal = ["COMPLETE", "CANCELED", "CANCELLED", "REJECTED"].includes(status);
+        if (terminal || ["OPEN", "TRIGGER_PENDING", "PARTIAL", "PARTIALLY_FILLED"].includes(status) &&
+            ["qty", "prc", ...(wanted.trgprc == null ? [] : ["trgprc"])].every(key => Number(order[key]) === wanted[key])) {
+          this.clearOrderEdit(account, String(intent.order_id));
+        }
+      }
     },
     hasManualStops(account: string, symbol: string): boolean {
       return !!db.prepare("SELECT 1 FROM manual_stop_intent WHERE account=? AND symbol=? LIMIT 1").get(account, symbol);

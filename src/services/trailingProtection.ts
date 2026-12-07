@@ -3,12 +3,17 @@ import { reconstructOpeningFill } from "../domain/positionLifecycle.js";
 import { isLotExitPending, planLotSync } from "../domain/lotSync.js";
 import { aggregateFills, asBook, getOrderState, orderFillMismatch } from "./reconciliationService.js";
 import { createBrokerStops, type StopOrderObservation } from "./brokerStops.js";
-import { validateRule } from "../stores/riskStore.js";
+import { ENTRY_QUOTE_REQUIRED, validateRule } from "../stores/riskStore.js";
 import { diagnostic } from "./diagnostics.js";
 
 const conflict = (message: string) => Object.assign(new Error(message), { status: 409 });
 const rounded = (price: number) => Number(price.toFixed(2));
 const day = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+const quoteTimestamp = (value: unknown) => {
+  const stamp = typeof value === "string" &&
+    /^(\d{2}):(\d{2}):(\d{2}) (\d{2})-(\d{2})-(\d{4})$/.exec(value);
+  return stamp ? Date.parse(`${stamp[6]}-${stamp[5]}-${stamp[4]}T${stamp[1]}:${stamp[2]}:${stamp[3]}+05:30`) : NaN;
+};
 type ManagedLot = {
   lotId: string;
   symbol: string;
@@ -214,9 +219,7 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
       throw conflict("No definite protection rejection for this position lifecycle and lot group");
     }
     const quote = await brokerRead("GetQuotes", { exch: ctx.position.exch, token: ctx.position.token });
-    const stamp = typeof quote?.request_time === "string" &&
-      /^(\d{2}):(\d{2}):(\d{2}) (\d{2})-(\d{2})-(\d{4})$/.exec(quote.request_time);
-    const quoteAt = stamp ? Date.parse(`${stamp[6]}-${stamp[5]}-${stamp[4]}T${stamp[1]}:${stamp[2]}:${stamp[3]}+05:30`) : NaN;
+    const quoteAt = quoteTimestamp(quote?.request_time);
     const price = Number(selected.side === "long" ? quote?.bp1 : quote?.sp1);
     const depth = Number(selected.side === "long" ? quote?.bq1 : quote?.sq1);
     const lower = Number(quote?.lc);
@@ -270,7 +273,7 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
     } else await stops.arm(config);
     if (lot) lots.updateProtection(account, lot.lotId, { stopLoss: trigger, target, protectionEnabled: true });
   }
-  async function configureGroup(ctx, group, trigger, target, step, allowRecovered = false) {
+  async function configureGroup(ctx, group, trigger, target, step, allowRecovered = false, limit?: number) {
     if (!group.members.length || group.members.some(lot => isLotExitPending(lot))) {
       throw conflict("Lot group is exiting or has no open quantity");
     }
@@ -299,7 +302,8 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
       }
     } else {
       const quantity = group.members.reduce((sum, lot) => sum + lot.remainingQuantity, 0);
-      const config = spec(ctx, group.anchor, trigger, target, step, group.groupId, quantity);
+      const config = { ...spec(ctx, group.anchor, trigger, target, step, group.groupId, quantity),
+        ...(limit !== undefined && { limit }) };
       if (!Number.isFinite(config.tick) || config.tick <= 0) {
         throw conflict("Cannot verify the instrument tick size");
       }
@@ -629,17 +633,54 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
           });
         }
       }
-      if (!rule || rule.status === "closed") {
-        if (!rule) store.clearMissingConfiguration(account, entry.symbol);
-        const price = ctx.opening.openingPrice;
-        if (rounded(price - sign * settings.stopPoints) <= 0) {
-          throw conflict("Configured broker SL trigger is not positive; virtual levels are saved but broker protection needs attention");
+      const defaultTriggers = new Map<number, { trigger: number; limit?: number }>();
+      const defaultTrigger = async (price: number) => {
+        const raw = rounded(price - sign * settings.stopPoints);
+        const tick = Number(ctx.position.ti);
+        if (sign < 0 || raw >= 1 + tick) return { trigger: raw };
+        const cached = defaultTriggers.get(raw);
+        if (cached) return cached;
+        const started = Date.now();
+        let quote;
+        try {
+          quote = await brokerRead("GetQuotes", { exch: position.exch, token: position.token });
+        } catch (error) {
+          console.error("Unable to verify low-price broker SL-LMT quote", { code: error.code });
+          throw conflict(ENTRY_QUOTE_REQUIRED);
         }
+        const quoteAt = quoteTimestamp(quote?.request_time);
+        const bid = Number(quote?.bp1);
+        const depth = Number(quote?.bq1);
+        const ltp = Number(quote?.lp);
+        const lower = Number(quote?.lc);
+        const upper = Number(quote?.uc);
+        const minimum = rounded(Math.ceil((lower - 1e-8) / tick) * tick);
+        const trigger = rounded(Math.max(minimum, Math.ceil((raw - 1e-8) / tick) * tick));
+        if (quote?.stat !== "Ok" || quote.exch !== position.exch || quote.tsym !== entry.symbol ||
+            String(quote.token) !== String(position.token) || Number(quote.ti) !== tick ||
+            Date.now() - started > 5_000 || !Number.isFinite(quoteAt) ||
+            quoteAt < started - 5_000 || quoteAt > Date.now() + 1_000 ||
+            !Number.isFinite(bid) || !Number.isFinite(depth) || depth <= 0 || !Number.isFinite(ltp) ||
+            bid < trigger + tick - 1e-8 || ltp < trigger + tick - 1e-8 ||
+            !Number.isFinite(lower) || !Number.isFinite(upper) ||
+            lower <= 0 || upper < Math.max(bid, ltp)) {
+          throw conflict(ENTRY_QUOTE_REQUIRED);
+        }
+        const terms = { trigger, limit: minimum };
+        defaultTriggers.set(raw, terms);
+        return terms;
+      };
+      if (!rule || rule.status === "closed") {
+        const price = ctx.opening.openingPrice;
         const fresh = validateRule(entry.symbol, { instrument: `${position.exch}|${position.token}`, side: ctx.opening.side,
           entry: price, mode: settings.targetTrailing === false ? "static" : "target_trail",
-          slPrice: rounded(price - sign * settings.stopPoints),
+          slPrice: (await defaultTrigger(price)).trigger,
           slPoints: settings.stopPoints, targetPrice: settings.targetPoints === null ? null : rounded(price + sign * settings.targetPoints),
           trailPoints: settings.targetTrailing === false ? null : settings.trailPoints, monitor: settings.monitor });
+        if (!rule) {
+          store.clearMissingConfiguration(account, entry.symbol);
+          store.clearEntryQuoteWarning(account, entry.symbol);
+        }
         rule = store.saveDefault(account, position.prd, ctx.opening, fresh, rule?.rev ?? null);
       }
       if (!store.matchesLifecycle(account, position, ctx.opening, rule)) throw conflict("Entry lifecycle changed before protection was armed");
@@ -654,11 +695,13 @@ export function createTrailingProtection({ store, lots, getSession, account, tra
           const prior = stops.list(entry.symbol).find(row =>
             row.groupId === group.groupId || group.members.some(lot => row.lotId === lot.lotId));
           if (!prior && group.members.some(lot => store.lotOptedOut(account, lot.lotId, ctx.lifecycle))) continue;
+          const terms: { trigger: number; limit?: number } = prior ? { trigger: prior.trigger } : settings.resizeOnly
+            ? { trigger: rule.slPrice } : await defaultTrigger(group.anchor.entryAveragePrice);
           await configureGroup(ctx, group,
-            prior?.trigger ?? (settings.resizeOnly ? rule.slPrice : rounded(group.anchor.entryAveragePrice - sign * settings.stopPoints)),
+            terms.trigger,
             prior?.target ?? (settings.resizeOnly ? rule.targetPrice :
               rounded(group.anchor.entryAveragePrice + sign * settings.targetPoints)),
-            prior?.step ?? settings.trailPoints ?? rule.trailPoints, true);
+            prior?.step ?? settings.trailPoints ?? rule.trailPoints, true, terms.limit);
         }
       }
       if (getOrderState(matchingOrder) === "final") finish();

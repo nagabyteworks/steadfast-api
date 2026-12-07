@@ -298,7 +298,9 @@ export function createBrokerStops({
     for (const key of ["quantity", "trigger", "limit", "target", "step"] as const) {
       if (Object.hasOwn(changes, key)) edit[key] = changes[key];
     }
-    if (Object.hasOwn(edit, "trigger") && !Object.hasOwn(edit, "limit")) edit.limit = null;
+    if (Object.hasOwn(edit, "trigger") && !Object.hasOwn(edit, "limit")) {
+      edit.limit = row.side === "long" && paise(edit.trigger) <= 100 ? row.limit ?? row.tick : null;
+    }
     const wanted = { ...row, ...edit };
     validate(wanted);
     if (row.trigger === wanted.trigger && row.quantity === wanted.quantity && stopLimit(row) === stopLimit(wanted)) {

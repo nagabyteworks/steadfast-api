@@ -107,6 +107,18 @@ test("custom manual stop limits persist after confirmation and subsequent milest
   assert.equal(advanced.limit, null);
 });
 
+test("editing a low-priced stop retains its valid floor until the one-rupee limit is possible", async t => {
+  const { stops, calls } = fixture(t);
+  const placed = await stops.arm({ ...spec, trigger: 0.1, limit: 0.1 });
+  const [armed] = await stops.observe([snapshot(placed, { price: 0.1 })]);
+  await stops.edit(armed, { trigger: 0.2 });
+  assert.equal(calls[1].fields.trgprc, "0.20");
+  assert.equal(calls[1].fields.prc, "0.10");
+  const [confirmed] = await stops.observe([snapshot(armed, { triggerPrice: 0.2, price: 0.1 })]);
+  await stops.edit(confirmed, { trigger: 2 });
+  assert.equal(calls[2].fields.prc, "1.00");
+});
+
 test("blocks invalid terms, gates submission, and excludes overlapping lot/aggregate claims", async t => {
   const { stops, calls, disableTrading } = fixture(t);
   for (const edit of [{ trigger: 0.9 }, { tick: undefined }, { tick: 0.001 }, { tick: 0.3 },

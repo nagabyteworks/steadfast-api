@@ -5,6 +5,7 @@ import { nextExpiry } from "./sessionStore.js";
 
 const MONITORS = new Set(["server"]);
 const MODES = new Set(["target_trail"]);
+export const ENTRY_QUOTE_REQUIRED = "A fresh matching market quote and valid price bands are required for the low-price broker SL-LMT";
 const COLUMNS = "tsym, instrument, side, entry, mode, sl_price, sl_points, target_price, trail_points, status, message, rev, expires_at, updated_at, monitor";
 
 const toRule = (row) => ({
@@ -254,6 +255,11 @@ function createRiskStore(directory) {
     clearMissingConfiguration(account: string, symbol: string) {
       db.prepare(`DELETE FROM risk_reconciliation WHERE account=? AND tsym=? AND
         reason='Open position has no saved protection configuration to restore'`).run(account, symbol);
+    },
+    clearEntryQuoteWarning(account: string, symbol: string) {
+      db.prepare(`DELETE FROM risk_reconciliation WHERE account=? AND tsym=? AND reason=?
+        AND NOT EXISTS (SELECT 1 FROM risk_rule WHERE tsym=?)`)
+        .run(account, symbol, `Broker SL-LMT not confirmed: ${ENTRY_QUOTE_REQUIRED}`, symbol);
     },
     get(tsym) {
       const row = selectOne.get(tsym, Date.now());

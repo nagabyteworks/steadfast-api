@@ -44,6 +44,7 @@ function fixture(t) {
   const trades = [];
   const positions = [];
   const writes = [];
+  const quote = { data: { stat: "Not_Ok" } as Record<string, string> };
   const previous = axios.post;
   const post = async (url, payload) => {
     const action = url.split("/").pop();
@@ -52,6 +53,7 @@ function fixture(t) {
     if (action === "TradeBook") return { status: 200, data: trades };
     if (action === "PositionBook") return { status: 200, data: positions };
     if (action === "GetSecurityInfo") return { status: 200, data: { stat: "Ok", token: "123", ls: "75", ti: "0.05" } };
+    if (action === "GetQuotes") return { status: 200, data: quote.data };
     writes.push({ action, ...data });
     if (action === "PlaceOrder") {
       const id = String(orders.length + 1);
@@ -106,7 +108,7 @@ function fixture(t) {
     await scheduler.runOnce();
   };
   return { dir, request, internal, entry, cycle: () => scheduler.runOnce(), status: () => scheduler.getStatus(),
-    writes, orders, positions, trades, store, lots, protection };
+    writes, orders, positions, trades, store, lots, protection, quote };
 }
 
 function addUnprotectedLots(f, side: "long" | "short" = "long") {
@@ -174,6 +176,68 @@ test("each additional managed entry gets its own fill-based virtual defaults", a
   const groups = (await f.request("GET", "/lots")).body.lots;
   assert.deepEqual(groups.map(lot => [lot.entryOrderId, lot.virtualStopLoss, lot.virtualTarget, lot.virtualTargetTrailStep]),
     [["1", 90, 120, 10], [second.norenordno, 113, 155, 5]]);
+});
+
+test("low-premium entry places a tick-aligned broker stop only after a fresh safe quote", async t => {
+  const f = fixture(t);
+  f.quote.data = { ...depthQuote(), lp: "2.10", bp1: "2.05", lc: "0.10", uc: "20" };
+  const response = await f.request("POST", "/placeOrder", {
+    exch: "NFO", tsym: symbol, prd: "M", trantype: "B", prctyp: "LMT",
+    prc: "2.15", ret: "DAY", qty: "75",
+  }, { "x-steadfast-target-trail": JSON.stringify({ ...settings, targetPoints: 10 }) });
+  assert.equal(response.status, 200);
+  f.positions.push({ ...bookPosition, netqty: "75", daybuyqty: "75", lp: "2.10" });
+  Object.assign(f.orders[0], { status: "COMPLETE", fillshares: "75" });
+  f.trades.push({ ...bookPosition, norenordno: "1", flid: "F1", flqty: "75", flprc: "2.15",
+    fltm: "01-12-2026 09:20:00", trantype: "B" });
+  await f.cycle();
+  assert.deepEqual([f.orders[1].prctyp, f.orders[1].trgprc, f.orders[1].prc], ["SL-LMT", "0.10", "0.10"]);
+  const [lot] = f.lots.listBySymbol(session.userid, symbol);
+  assert.deepEqual([lot.virtualStopLoss, lot.virtualTarget, lot.virtualTargetTrailStep], [0.05, 12.15, 10]);
+  assert.equal(f.protection.stops.list(symbol)[0].state, "placing");
+  await f.cycle();
+  assert.equal(f.protection.stops.list(symbol)[0].state, "armed");
+  const [target] = (await f.internal("GET", "lots")).body.lots.filter(rule => rule.tsym.startsWith("@target:"));
+  const trailed = await f.internal("POST", "lots/trigger", {
+    lotId: target.tsym, rev: target.rev, reason: "Target", quoteAt: Date.now(), ltp: 12.15,
+  });
+  assert.equal(trailed.body.trailing, "awaiting_broker_confirmation");
+  assert.deepEqual([f.writes.at(-1).action, f.writes.at(-1).norenordno, f.writes.at(-1).trgprc, f.writes.at(-1).prc],
+    ["ModifyOrder", f.orders[1].norenordno, "12.15", "11.15"]);
+  assert.equal(f.lots.get(session.userid, lot.lotId).virtualStopLoss, 0.05);
+  await f.cycle();
+  await f.internal("GET", "lots");
+  assert.equal(f.lots.get(session.userid, lot.lotId).virtualStopLoss, 12.15);
+});
+
+test("low-premium entries do not place a broker stop on stale or unsafe quotes", async t => {
+  for (const [name, overrides] of [
+    ["stale", { request_time: "09:00:00 01-01-2020" }],
+    ["market at trigger", { bp1: "0.10", lp: "0.10" }],
+    ["wrong instrument", { token: "999" }],
+  ] as const) {
+    await t.test(name, async t => {
+      const f = fixture(t);
+      f.quote.data = { ...depthQuote(), lp: "2.10", bp1: "2.05", lc: "0.10", uc: "20", ...overrides };
+      await f.request("POST", "/placeOrder", {
+        exch: "NFO", tsym: symbol, prd: "M", trantype: "B", prctyp: "LMT",
+        prc: "2.15", ret: "DAY", qty: "75",
+      }, { "x-steadfast-target-trail": JSON.stringify({ ...settings, targetPoints: 10 }) });
+      f.positions.push({ ...bookPosition, netqty: "75", daybuyqty: "75", lp: "2.10" });
+      Object.assign(f.orders[0], { status: "COMPLETE", fillshares: "75" });
+      f.trades.push({ ...bookPosition, norenordno: "1", flid: "F1", flqty: "75", flprc: "2.15",
+        fltm: "01-12-2026 09:20:00", trantype: "B" });
+      await f.cycle();
+      assert.equal(f.writes.length, 1);
+      assert.equal(f.status().positions[symbol], "ACTION REQUIRED");
+      assert.equal(f.lots.listBySymbol(session.userid, symbol)[0].virtualTarget, 12.15);
+      if (name === "stale") {
+        f.quote.data = { ...depthQuote(), lp: "2.10", bp1: "2.05", lc: "0.10", uc: "20" };
+        await f.cycle();
+        assert.deepEqual([f.orders[1].trgprc, f.orders[1].prc], ["0.10", "0.10"]);
+      }
+    });
+  }
 });
 
 test("low-premium fills retain virtual defaults when the broker stop cannot be placed", async t => {
@@ -384,7 +448,7 @@ test("trailing modifies an owned broker stop and advances levels only after conf
   const f = fixture(t);
   await f.entry();
   const [lot] = f.lots.listBySymbol(session.userid, symbol);
-  await f.request("PATCH", `/lots/${lot.lotId}/virtual-trailing`, { value: 10, target: 120 });
+  assert.equal(lot.virtualTargetTrailStep, 10);
   const riskRules = (await f.internal("GET", "rules")).body.rules;
   assert.equal(riskRules.length, 0, "the older broker milestone must not race the group target");
   const [rule] = (await f.internal("GET", "lots")).body.lots.filter(item => item.tsym.startsWith("@target:"));
@@ -395,6 +459,7 @@ test("trailing modifies an owned broker stop and advances levels only after conf
   assert.equal(f.writes.length, writes + 1);
   assert.equal(f.writes.at(-1).action, "ModifyOrder");
   assert.equal(f.writes.at(-1).trgprc, "130.00");
+  assert.equal(f.writes.at(-1).norenordno, f.orders[1].norenordno);
   assert.equal(f.lots.get(session.userid, lot.lotId).virtualTarget, 120);
   assert.equal(f.lots.get(session.userid, lot.lotId).virtualStopLoss, 90);
   assert.equal((await f.request("PATCH", `/lots/${lot.lotId}/virtual-trailing`, { value: null })).status, 409);

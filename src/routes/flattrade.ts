@@ -266,6 +266,36 @@ const createFlattradeRouter = (
       ? (process.env.FLATTRADE_CLIENT_ID || getStoredSession()?.userid || "")
       : "";
 
+    router.post("/lots/:lotId/broker-stop", requireTradingEnabled, requireServerManagedTrading, async (req, res) => {
+      const lot = lotLedger.get(lotAccount(), req.params.lotId);
+      const trigger = req.body?.trigger;
+      if (!lot || lot.remainingQuantity <= 0) return res.status(404).json({ message: "Active lot not found" });
+      if (typeof trigger !== "number" || !Number.isFinite(trigger) || trigger <= 0) {
+        return res.status(400).json({ message: "A positive SL trigger is required" });
+      }
+      if (!protection) return res.status(503).json({ message: "Server protection is unavailable" });
+      try {
+        const stop = await protection.exclusive(lot.symbol, () => protection.placeLotStop(lot, trigger));
+        notifyRiskChanged();
+        return res.set("Cache-Control", "no-store").json({ stop });
+      } catch (error) {
+        return res.status(error.status || 502).json({ message: error.status ? error.message : "Unable to place the group's SL-LMT" });
+      }
+    });
+
+    router.delete("/lots/:lotId/broker-stop", requireTradingEnabled, requireServerManagedTrading, async (req, res) => {
+      const lot = lotLedger.get(lotAccount(), req.params.lotId);
+      if (!lot || lot.remainingQuantity <= 0) return res.status(404).json({ message: "Active lot not found" });
+      if (!protection) return res.status(503).json({ message: "Server protection is unavailable" });
+      try {
+        const stop = await protection.exclusive(lot.symbol, () => protection.cancelLotStop(lot));
+        notifyRiskChanged();
+        return res.set("Cache-Control", "no-store").json({ stop });
+      } catch (error) {
+        return res.status(error.status || 502).json({ message: error.status ? error.message : "Unable to cancel the group's SL-LMT" });
+      }
+    });
+
     router.patch("/lots/:lotId/broker-stop", requireTradingEnabled, requireServerManagedTrading, async (req, res) => {
       const lot = lotLedger.get(lotAccount(), req.params.lotId);
       const orderId = req.body?.orderId;
@@ -364,8 +394,8 @@ const createFlattradeRouter = (
             return lotLedger.updateVirtualGroup(account, lot.lotId,
               value === null ? { step: null } : { step: value, target: current.virtualTarget ?? target });
           }
-          if (level === "target" && value === null && lot.virtualTargetTrailStep != null) {
-            throw Object.assign(new Error("Disable target trailing before removing its target"), { status: 409 });
+          if (level === "target" && value === null) {
+            return lotLedger.updateVirtualGroup(account, lot.lotId, { target: null, step: null });
           }
           return lotLedger.setVirtualLevelGroup(account, lot.lotId, level, value);
         });

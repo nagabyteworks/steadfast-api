@@ -19,6 +19,7 @@ import { isFreshQuote } from "../domain/quoteFreshness.js";
 import { entryTrailSettings, type TrailingProtection } from "../services/trailingProtection.js";
 import { asBook, getOrderState } from "../services/reconciliationService.js";
 import { diagnostic } from "../services/diagnostics.js";
+import { encodeSymbol, orderPayload } from "../services/flattradeOrderPayload.js";
 import { createPendingOrderEditor } from "../services/pendingOrderEdits.js";
 import { apiDirectory } from "../runtimePaths.js";
 import type { StoredCredentials, SymbolStrike } from "../types/domain.js";
@@ -32,10 +33,6 @@ const serverManagedOrderFields = new Set([
 ]);
 
 const lotSizeFiles = { NFO: "Nfo_Index_Derivatives.csv", BFO: "Bfo_Index_Derivatives.csv" };
-const encodeSymbol = (symbol) => encodeURIComponent(symbol).replace(/%20/g, "+")
-  .replace(/[!'()*]/g, (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
-const orderPayload = (fields: Record<string, unknown>, sessionKey: string) =>
-  `jData=${JSON.stringify(fields)}&jKey=${sessionKey}`;
 const readNfoLotSize = (tradingSymbol, exchange = "NFO") => new Promise((resolve, reject) => {
   const filePath = path.join(apiDirectory, "symbols", lotSizeFiles[exchange]);
   const source = fs.createReadStream(filePath);

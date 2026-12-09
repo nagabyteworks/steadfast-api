@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import axios from "axios";
 import { diagnostic, errorDetails } from "./diagnostics.js";
+import { encodeSymbol, orderPayload } from "./flattradeOrderPayload.js";
 import type { BrokerSession } from "../types/domain.js";
 import {
   createBrokerStopStore, stopError,
@@ -13,8 +14,10 @@ type Action = "PlaceOrder" | "ModifyOrder" | "CancelOrder";
 type Request = (action: Action, fields: Record<string, string>, session: BrokerSession) => Promise<unknown>;
 type TerminalHandler = (row: BrokerStopRow, order: StopTerminal) => void;
 const requestBroker: Request = async (action, fields, session) => {
-  const form = new URLSearchParams({ jData: JSON.stringify(fields), jKey: session.usersession });
-  const response = await axios.post(`https://piconnect.flattrade.in/PiConnectAPI/${action}`, form.toString(), {
+  const payload = orderPayload({
+    ...fields, ...(fields.tsym !== undefined && { tsym: encodeSymbol(fields.tsym) }),
+  }, session.usersession);
+  const response = await axios.post(`https://piconnect.flattrade.in/PiConnectAPI/${action}`, payload, {
     headers: { "Content-Type": "application/x-www-form-urlencoded" }, timeout: 10_000, maxRedirects: 0,
   });
   return response.data;

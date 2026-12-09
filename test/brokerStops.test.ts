@@ -539,17 +539,36 @@ test("does not adopt a regressive fill or release a malformed COMPLETE order", a
   assert.equal(stops.list().length, 0);
 });
 
-test("wire format form-escapes special symbols and session once, without double-encoding jData.tsym", async t => {
+test("owned stop placement, modification and cancellation use the SDK literal JSON envelope", async t => {
   const { db } = fixture(t);
-  const symbol = "M&M +CE";
-  const mock = t.mock.method(axios, "post", async (url, body) => {
-    assert.match(url, /\/PlaceOrder$/);
-    const form = new URLSearchParams(body);
-    assert.equal(JSON.parse(form.get("jData")).tsym, symbol);
-    assert.equal(form.get("jKey"), "a+b&c");
-    return { data: { stat: "Ok", norenordno: "mocked" } };
+  const symbol = "M&M +CE!'()*";
+  const actions: string[] = [];
+  const mock = t.mock.method(axios, "post", async (url, body, config) => {
+    const action = url.split("/").pop();
+    actions.push(action);
+    assert.ok(body.startsWith('jData={"'), "Flattrade expects literal JSON, not form-encoded jData");
+    assert.ok(body.endsWith("&jKey=a+b&c"));
+    const fields = JSON.parse(body.slice("jData=".length, body.length - "&jKey=a+b&c".length));
+    assert.equal(fields.uid, account.userid);
+    assert.equal(config.headers["Content-Type"], "application/x-www-form-urlencoded");
+    if (action === "CancelOrder") {
+      assert.deepEqual(fields, { uid: account.userid, norenordno: "mocked" });
+    } else {
+      assert.equal(fields.tsym, "M%26M+%2BCE%21%27%28%29%2A");
+      assert.equal(fields.prctyp, "SL-LMT");
+      assert.equal(fields.trgprc, action === "PlaceOrder" ? "90.00" : "95.00");
+      assert.equal(fields.prc, action === "PlaceOrder" ? "89.00" : "94.00");
+      if (action === "PlaceOrder") assert.match(fields.remarks, /^sf[0-9a-f]{16}$/);
+      else assert.equal(fields.norenordno, "mocked");
+    }
+    return { data: action === "PlaceOrder" ? { stat: "Ok", norenordno: "mocked" } : { stat: "Ok", result: "mocked" } };
   });
   const stops = createBrokerStops({ db, getSession: () => ({ ...account, usersession: "a+b&c" }), tradingEnabled: () => true });
-  await stops.arm({ ...spec, symbol });
-  assert.equal(mock.mock.callCount(), 1);
+  const placed = await stops.arm({ ...spec, symbol });
+  const [armed] = await stops.observe([snapshot(placed)]);
+  await stops.edit(armed, { trigger: 95 });
+  const [modified] = await stops.observe([snapshot(armed, { triggerPrice: 95, price: 94 })]);
+  await stops.disable(modified);
+  assert.deepEqual(actions, ["PlaceOrder", "ModifyOrder", "CancelOrder"]);
+  assert.equal(mock.mock.callCount(), 3);
 });
